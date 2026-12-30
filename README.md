@@ -12,15 +12,15 @@ installs an update. What it needs is in the archive.
 
 ```sh
 # macOS (Apple silicon)
-gh release download -R eimexdev/qscan -p '*macos*' -O - | tar xz -C ~/.local/bin
+curl -fL https://github.com/eimexdev/qscan/releases/latest/download/qscan-macos-arm64.tar.gz | tar xz -C ~/.local/bin
 
 # Linux (x86-64, Ubuntu 22.04 or newer)
-gh release download -R eimexdev/qscan -p '*linux*' -O - | tar xz -C ~/.local/bin
+curl -fL https://github.com/eimexdev/qscan/releases/latest/download/qscan-linux-x86_64.tar.gz | tar xz -C ~/.local/bin
 ```
 
 ```powershell
 # Windows (x64)
-gh release download -R eimexdev/qscan -p '*windows*' -O "$env:TEMP\qscan.zip" --clobber
+Invoke-WebRequest https://github.com/eimexdev/qscan/releases/latest/download/qscan-windows-x86_64.zip -OutFile "$env:TEMP\qscan.zip"
 Expand-Archive "$env:TEMP\qscan.zip" "$HOME\.local\bin" -Force
 ```
 
@@ -64,7 +64,8 @@ between, and it keeps no other copy of the scan. With several computers, pair ea
 
 `scripts/install` builds and installs the command on macOS or Linux. It needs
 [Blood](https://github.com/anomalyco/blood) 0.0.28; Windows also needs LLVM and the Visual Studio C++ build tools,
-and builds with `cd blood; blood build -o ../build/qscan.exe`. The app needs Xcode.
+and builds with `cd blood; blood build -o ../build/qscan.exe`. The app needs Xcode, and your own
+team and bundle identifier in `ios/project.yml` to sign it.
 
 ## Check it
 
@@ -85,5 +86,8 @@ git tag v0.1.0 && git push origin v0.1.0
 ```
 
 GitHub builds and tests it on all three systems, then publishes the release. The archives also hold
-[dumbpipe](https://github.com/n0-computer/dumbpipe) and [resvg](https://github.com/linebender/resvg), each
-under the MIT or Apache 2.0 licence.
+[dumbpipe](https://github.com/n0-computer/dumbpipe) and [resvg](https://github.com/linebender/resvg).
+
+## Licence
+
+[MIT](LICENSE). What the archives hold besides: [qscan-licenses.txt](qscan-licenses.txt).

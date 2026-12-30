@@ -41,6 +41,7 @@ jobs:
           mkdir -p dist
           (cd blood && blood build -o "../dist/qscan${{ matrix.exe }}")
           scripts/fetch-tools ${{ matrix.tools }} dist
+          cp qscan-licenses.txt dist/
           said=$("dist/qscan${{ matrix.exe }}" --version | tr -d '\r')
           echo "$said"
           if [ "$GITHUB_REF_TYPE" = tag ]; then [ "$said" = "qscan ${GITHUB_REF_NAME#v}" ]; fi
