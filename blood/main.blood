@@ -28,6 +28,7 @@ Export
   mesh <scan> <file> [--raw]  the LiDAR mesh, tidied: .stl .ply (--raw keeps every triangle)
 
   guide                       how to work with scans, written for coding agents
+  licenses                    whose work is built into qscan
 Add --json to receive, show, photos and measure for machine-readable output.
 Nothing runs in the background: the phone can only reach this computer during pair and receive.
 Plans are in metres with Z up. STEP, DXF and STL are written in millimetres.
@@ -71,12 +72,14 @@ using the LiDAR mesh behind the photo. Pixels count from the top-left of the ful
 Never edit files other than plan.json in a scan folder. room.json, mesh.ply and photos are the original.
 """
 
-/// The same as in package.blood and in the release's tag.
-const VERSION: str = "0.1.0"
+/// The same as in package.blood, ios/project.yml and the release's tag.
+const VERSION: str = "0.1.1"
 
-bundle App = {
+bundle System = {
     std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio,
 }
+
+bundle App = { BuiltIn, System }
 
 struct Args { words: Vec<str>, json: bool, raw: bool, reset: bool, of: str, timeout: u64 }
 
@@ -105,7 +108,9 @@ fn read_args(all: Vec<str>) -> Args fails { Oops } {
     a
 }
 
-pub fn main() -> u8 needs { App } {
+pub fn main() -> u8 needs { System } { provide { BuiltIn } { start() } }
+
+fn start() -> u8 needs { App } {
     let words = std.os.args()
     try {
         run(read_args(words)?)?
@@ -125,6 +130,7 @@ fn run(a: Args) needs { App } fails { Oops, std.sys.IoError } {
     let verb = if a.words.is_empty() { "help" } else { a.words[0].clone() }
     if verb == "help" { return print(HELP)? }
     if verb == "version" { return print("qscan $VERSION\n")? }
+    if verb == "licenses" { return print(std.text.from_utf8_lossy(built_in(LICENSES)))? }
     if verb == "guide" { return print(GUIDE)? }
     if verb == "pair" { return pair(a)? }
     if verb == "receive" { return bring(a)? }
@@ -400,28 +406,23 @@ fn export(m: Manifest, dir: str, to: str) needs { App } fails { Oops, std.sys.Io
     if to.ends_with(".stl") { return save(to, Mesh.from_solids(p.solids()).stl())? }
     if to.ends_with(".svg") { return save(to, draw.svg(p, m.name))? }
     if to.ends_with(".png") {
+        let mac = std.os.target() is .MacOs
+        let c = std.sys.command(if mac { "sips" } else { tool(RESVG)? })
         let svg = "$to.tmp.svg"
         std.sys.Fs.write_atomic(svg, draw.svg(p, m.name))?
         let fine = false
-        // macOS comes with the first and qscan's archive with the second.
-        let tools: Vec<Vec<str>> = [
-            ["sips", "-s", "format", "png", svg.clone(), "--out", to.clone()], ["resvg", svg.clone(), to.clone()],
-            ["rsvg-convert", svg.clone(), "-o", to.clone()], ["magick", svg.clone(), to.clone()],
-        ]
-        for tool in tools {
-            let c = std.sys.command(tool[0])
-            for a in tool[1..] { std.sys.arg(mut c, a) }
-            let done = try std.sys.Process.run_status(c)
-            if done is .Ok(r) {
-                fine = r.status == .Code(0)
-                if fine && r.stderr.contains("No match for") {
-                    std.sys.Stdio.eprintln("The picture has no labels, because this computer has no fonts. Install one (fonts-dejavu-core on Debian and Ubuntu)")
-                }
+        let args: Vec<str> = if mac { ["-s", "format", "png", svg.clone(), "--out", to.clone()] } else { [svg.clone(), to.clone()] }
+        for a in args { std.sys.arg(mut c, a) }
+        let why = ""
+        let done = try std.sys.Process.run_status(c)
+        if done is .Ok(r) {
+            if r.status == .Code(0) { fine = true } else { why = r.stderr.trim() }
+            if r.stderr.contains("No match for") {
+                std.sys.Stdio.eprintln("The picture has no labels, because this computer has no fonts. Install one (fonts-dejavu-core on Debian and Ubuntu)")
             }
-            if fine { break }
         }
         std.sys.Fs.remove(svg)?
-        if !fine { fail Oops { why: "nothing here can make a PNG. resvg comes with qscan, in the same archive: put both in a folder on your PATH, or export .svg" } }
+        if !fine { fail Oops { why: "couldn't make the PNG. $why\nExporting .svg still works" } }
         return print("$to\n")?
     }
     fail Oops { why: "$to: use .step, .dxf, .svg, .png, .obj, .stl or .json" }

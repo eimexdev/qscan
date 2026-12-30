@@ -1,34 +1,37 @@
 #!/bin/sh
-# Puts the two programs qscan uses in a folder: dumbpipe (the connection) and resvg (PNG export).
-#   fetch-tools linux-x86_64|linux-aarch64|macos-aarch64|windows-x86_64 FOLDER
+# Gets the two programs built into qscan, for the system this runs on: dumbpipe (the connection)
+# and resvg (PNG export). They go in blood/tools, where the build looks for them.
 set -e
-case "$1" in
-    linux-x86_64)
+cd "$(dirname "$0")/../blood"
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64)
         pipe="dumbpipe-v0.40.4-linux-x86_64.tar.gz 579cca9f0a52fe5ffff4e5872afa70c5d7c35f9400e271d5fdfc2f2eb0799d46"
         draw="resvg-linux-x86_64.tar.gz e2a3e1fd663fe4d1bb9569b8080dd86115194a47cdf3462c98bdcb2f1c453bb8" ;;
-    linux-aarch64)
+    Linux-aarch64)
         pipe="dumbpipe-v0.40.4-linux-aarch64.tar.gz 71da64f13fec9f429626ea42df36d91fbed3b3b8e8dedd4038f41661d0eed9d7"
         draw="resvg-linux-aarch64.tar.gz 1446361095f6adec060b7fdab67aa41c3fc223d370fb99e3974d117c5dbe24cd" ;;
-    macos-aarch64)
+    Darwin-arm64)
         pipe="dumbpipe-v0.40.4-darwin-aarch64.tar.gz 5d445cc123d9d615ae12f0e2a8e98d256cbc0692ff43b44d7418df6abccb6a77"
         draw="" ;; # macOS makes PNGs itself
-    windows-x86_64)
+    MINGW*-x86_64 | MSYS*-x86_64)
         pipe="dumbpipe-v0.40.4-windows-x86_64.zip aee3d236629c7d6858a41880b82e840a374ad69080adc004ef94834114f5a10a"
         draw="resvg-win-x86_64.zip a8cf69ee6452141d1014db2474de27bdcbcc7c2c3f0985c30006282bce580762" ;;
-    *) echo "No tools for $1" >&2; exit 1 ;;
+    *) echo "No tools for $(uname -s) on $(uname -m)" >&2; exit 1 ;;
 esac
-mkdir -p "$2"
+mkdir -p tools
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 get() { # address, file, sha256
     curl -fsSL --retry 3 -o "$tmp/$2" "$1/$2"
     if command -v sha256sum >/dev/null; then echo "$3  $tmp/$2" | sha256sum -c - >/dev/null
     else echo "$3  $tmp/$2" | shasum -a 256 -c - >/dev/null; fi
-    case "$2" in *.zip) (cd "$tmp" && if command -v unzip >/dev/null; then unzip -qo "$2"; else 7z x -y "$2" >/dev/null; fi) ;; *) tar -xzf "$tmp/$2" -C "$tmp" ;; esac
+    case "$2" in *.zip) (cd "$tmp" && if command -v unzip >/dev/null; then unzip -qo "$2"; else /c/Windows/System32/tar.exe -xf "$2"; fi) ;; *) tar -xzf "$tmp/$2" -C "$tmp" ;; esac
 }
 # shellcheck disable=SC2086
 get https://github.com/n0-computer/dumbpipe/releases/download/v0.40.4 $pipe
 # shellcheck disable=SC2086
 [ -z "$draw" ] || get https://github.com/linebender/resvg/releases/download/v0.51.0 $draw
-find "$tmp" -type f \( -name dumbpipe -o -name dumbpipe.exe -o -name resvg -o -name resvg.exe \) -exec sh -c '
-    for f; do chmod 755 "$f"; mv -f "$f" "$0/"; done' "$2" {} +
+for name in dumbpipe resvg; do
+    file=$(find "$tmp" -type f \( -name $name -o -name $name.exe \))
+    [ -z "$file" ] || mv -f "$file" tools/$name
+done

@@ -4,7 +4,7 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: ["blood/**", "scripts/**", ".github/workflows/release.yml"]
+    paths: ["blood/**", "scripts/**", "install.*", ".github/workflows/release.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,9 +14,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-15, blood: macos-arm64.tar.gz, tools: macos-aarch64, name: qscan-macos-arm64.tar.gz }
-          - { os: ubuntu-24.04, blood: linux-x86_64.tar.gz, tools: linux-x86_64, name: qscan-linux-x86_64.tar.gz }
-          - { os: windows-2025, blood: windows-x86_64.zip, tools: windows-x86_64, name: qscan-windows-x86_64.zip, exe: .exe }
+          - { os: macos-15, blood: macos-arm64.tar.gz, name: qscan-macos-arm64 }
+          - { os: ubuntu-24.04, blood: linux-x86_64.tar.gz, name: qscan-linux-x86_64 }
+          - { os: windows-2025, blood: windows-x86_64.zip, name: qscan-windows-x86_64.exe, exe: .exe }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     defaults:
@@ -38,23 +38,22 @@ jobs:
           dirname "$PWD/$(find . -name "blood${{ matrix.exe }}" -type f | head -1)" | { read -r d; [ -z "${{ matrix.exe }}" ] || d=$(cygpath -w "$d"); echo "$d"; } >> "$GITHUB_PATH"
       - name: Build
         run: |
-          mkdir -p dist
-          (cd blood && blood build -o "../dist/qscan${{ matrix.exe }}")
-          scripts/fetch-tools ${{ matrix.tools }} dist
-          cp qscan-licenses.txt dist/
-          said=$("dist/qscan${{ matrix.exe }}" --version | tr -d '\r')
+          scripts/fetch-tools
+          (cd blood && blood build -o "../${{ matrix.name }}")
+          said=$("./${{ matrix.name }}" --version | tr -d '\r')
           echo "$said"
           if [ "$GITHUB_REF_TYPE" = tag ]; then [ "$said" = "qscan ${GITHUB_REF_NAME#v}" ]; fi
+      - name: Install
+        env:
+          QSCAN_FILE: ${{ matrix.name }}
+          QSCAN_BIN: installed
+        run: |
+          if [ -n "${{ matrix.exe }}" ]; then powershell -NoProfile -Command "Get-Content -Raw install.ps1 | Invoke-Expression"; else sh install.sh; fi
       - name: Test
         run: |
           (cd blood && blood test)
-          export PATH="$PWD/dist:$PATH"
-          python3 scripts/fake_phone.py "dist/qscan${{ matrix.exe }}" build/room
-          "dist/qscan${{ matrix.exe }}" export build/room build/room.png
-      - name: Pack
-        run: |
-          cd dist
-          case "${{ matrix.name }}" in *.zip) 7z a "../${{ matrix.name }}" ./* ;; *) tar -czf "../${{ matrix.name }}" * ;; esac
+          python3 scripts/fake_phone.py "installed/qscan${{ matrix.exe }}" build/room
+          "installed/qscan${{ matrix.exe }}" export build/room build/room.png
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}

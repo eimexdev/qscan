@@ -1,8 +1,13 @@
 Package {
     name: "qscan"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "qscan.main"
     toolchain: "0.0.28"
     // What `phone.blood` offers the app.
-    ffi: Ffi { symbols: ["qscan_*"] }
+    ffi: Ffi {
+        symbols: ["qscan_*"]
+        macos: Link { c_sources: ["tools.c"], include_dirs: ["."] }
+        linux: Link { c_sources: ["tools.c"], include_dirs: ["."] }
+        windows: Link { c_sources: ["tools.c"], include_dirs: ["."] }
+    }
 }

@@ -1,0 +1,44 @@
+/// The programs built into qscan, so that it installs as one file: dumbpipe for the connection to the
+/// phone, and resvg to make PNGs where the system can't.
+namespace qscan
+
+pub shareable extern service BuiltIn {
+    fn size(which: u32) -> u64 = "qscan_built_in_size"
+    fn copy(which: u32, mut into: [u8]) = "qscan_built_in_copy"
+}
+
+const DUMBPIPE: u32 = 0
+const LICENSES: u32 = 1
+const RESVG: u32 = 2
+
+fn built_in(which: u32) -> std.bytes.Bytes needs { BuiltIn } {
+    let out: Vec<u8> = Vec.filled(BuiltIn.size(which), 0u8)
+    BuiltIn.copy(which, mut out)
+    std.bytes.Bytes.from_vec(move out)
+}
+
+/// Where the program is, putting it there the first time. A system only runs programs from disk, so
+/// they live in qscan's own folder, and the ones an older qscan left go.
+fn tool(which: u32) -> str needs { BuiltIn, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Oops, std.sys.IoError } {
+    let all = "${make_home()?}/tools"
+    let name = if which == DUMBPIPE { "dumbpipe" } else { "resvg" }
+    let end = if std.os.target() is .Windows { ".exe" } else { "" }
+    let path = "$all/$VERSION/$name$end"
+    if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.len == BuiltIn.size(which) { return path }
+    std.sys.Fs.make_dir_all("$all/$VERSION")?
+    for e in std.sys.Fs.list(all)? {
+        // One that is still running can't be removed on Windows; the next time will do.
+        if e.name != VERSION { let _ = try std.sys.Fs.remove_tree("$all/${e.name}") }
+    }
+    // Another qscan may be doing the same right now, so each writes its own copy, and either will do.
+    let part = "$path.${secret()?[0..12]}"
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 448)?
+    let wrote = try std.sys.Fs.write_all(file, built_in(which))
+    std.sys.Fs.close(move file)?
+    if move wrote is .Err(e) { fail move e }
+    if (try std.sys.Fs.rename(part, path)).is_err() {
+        std.sys.Fs.remove(part)?
+        if !std.sys.Fs.exists(path)? { fail Oops { why: "couldn't put $name in $all" } }
+    }
+    path
+}

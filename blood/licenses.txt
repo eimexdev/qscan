@@ -1,5 +1,5 @@
 qscan is under the MIT licence: https://github.com/eimexdev/qscan/blob/main/LICENSE
-The archives it comes in also hold the work of others, under these licences.
+It has the work of others built in, under these licences.
 
 
 ======== dumbpipe (https://github.com/n0-computer/dumbpipe)

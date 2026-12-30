@@ -7,29 +7,29 @@ The phone sends straight to your computer (macOS, Linux or Windows) over an encr
 
 ## Set up
 
-Get `qscan` from the [latest release](https://github.com/eimexdev/qscan/releases/latest). The same command
-installs an update. What it needs is in the archive.
+Paste this to your coding agent:
+
+> Install qScan on this computer and connect it to my iPhone. On macOS or Linux run
+> `curl -fsSL https://raw.githubusercontent.com/eimexdev/qscan/main/install.sh | sh`, on Windows run
+> `irm https://raw.githubusercontent.com/eimexdev/qscan/main/install.ps1 | iex` in PowerShell. Then run `qscan guide`
+> to learn how to use it, run `qscan pair`, and show me the code and the link it prints.
+
+Or do it yourself. The same line updates it later.
 
 ```sh
-# macOS (Apple silicon)
-curl -fL https://github.com/eimexdev/qscan/releases/latest/download/qscan-macos-arm64.tar.gz | tar xz -C ~/.local/bin
-
-# Linux (x86-64, Ubuntu 22.04 or newer)
-curl -fL https://github.com/eimexdev/qscan/releases/latest/download/qscan-linux-x86_64.tar.gz | tar xz -C ~/.local/bin
+# macOS (Apple silicon) and Linux (x86-64)
+curl -fsSL https://raw.githubusercontent.com/eimexdev/qscan/main/install.sh | sh
 ```
 
 ```powershell
-# Windows (x64)
-Invoke-WebRequest https://github.com/eimexdev/qscan/releases/latest/download/qscan-windows-x86_64.zip -OutFile "$env:TEMP\qscan.zip"
-Expand-Archive "$env:TEMP\qscan.zip" "$HOME\.local\bin" -Force
+# Windows, in PowerShell
+irm https://raw.githubusercontent.com/eimexdev/qscan/main/install.ps1 | iex
 ```
 
-The folder has to exist and be on your `PATH`. Then put the app on the phone and connect the two:
+Then `qscan pair`, once, and scan the code it shows with the app.
 
-```sh
-scripts/install-phone    # on a Mac with Xcode: builds the app onto the iPhone that is plugged in
-qscan pair               # once; scan the code it shows, or paste the link it copies into the app
-```
+The app needs an iPhone Pro and, for now, a Mac with Xcode to put it there: put your own team and bundle
+identifier in `ios/project.yml`, plug the phone in and run `scripts/install-phone`.
 
 ## Use
 
@@ -56,7 +56,7 @@ between, and it keeps no other copy of the scan. With several computers, pair ea
 - Names: RoomPlan calls most furniture "storage". `blood/naming.blood` picks the clearest photos of each
   thing, the phone's own language model (Apple Intelligence, iOS 27) says what they show, and the answer most
   photos agree on wins, if it fits the measured size. The photos never leave the phone for this.
-- Between them: [iroh](https://iroh.computer), a library in the app and the `dumbpipe` tool on the computer.
+- Between them: [iroh](https://iroh.computer), a library in the app, and the `dumbpipe` tool inside `qscan`.
   It connects the two directly when the networks allow and passes encrypted data through a public relay
   when they don't. Nothing is stored on the way.
 
@@ -64,8 +64,7 @@ between, and it keeps no other copy of the scan. With several computers, pair ea
 
 `scripts/install` builds and installs the command on macOS or Linux. It needs
 [Blood](https://github.com/anomalyco/blood) 0.0.28; Windows also needs LLVM and the Visual Studio C++ build tools,
-and builds with `cd blood; blood build -o ../build/qscan.exe`. The app needs Xcode, and your own
-team and bundle identifier in `ios/project.yml` to sign it.
+and builds with `scripts/fetch-tools` in Git Bash, then `cd blood; blood build -o ../build/qscan.exe`.
 
 ## Check it
 
@@ -79,15 +78,15 @@ In the simulator, New Scan makes a sample room.
 
 ## Release it
 
-Set the version in `blood/package.blood` and in `VERSION` in `blood/main.blood`, merge, then:
+Set the version in `blood/package.blood`, `blood/main.blood` (`VERSION`) and `ios/project.yml`, merge, then:
 
 ```sh
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.1.1 && git push origin v0.1.1
 ```
 
-GitHub builds and tests it on all three systems, then publishes the release. The archives also hold
-[dumbpipe](https://github.com/n0-computer/dumbpipe) and [resvg](https://github.com/linebender/resvg).
+GitHub builds and tests it on all three systems, then publishes the release.
 
 ## Licence
 
-[MIT](LICENSE). What the archives hold besides: [qscan-licenses.txt](qscan-licenses.txt).
+[MIT](LICENSE). Built into `qscan` are [dumbpipe](https://github.com/n0-computer/dumbpipe), which carries the
+connection, and [resvg](https://github.com/linebender/resvg), which makes PNGs. `qscan licenses` shows their terms.
