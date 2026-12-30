@@ -35,7 +35,11 @@ pub fn home() -> str needs { std.sys.Env } fails { Oops } {
 /// Creates `~/.qscan` for its owner only, and the scans folder inside it.
 pub fn make_home() -> str needs { std.sys.Env, std.sys.Fs } fails { Oops, std.sys.IoError } {
     let h = home()?
-    if !std.sys.Fs.exists(h)? { std.sys.Fs.create_dir_mode(h, 448)? }
+    if !std.sys.Fs.exists(h)? {
+        // Another qscan may get there first, which is fine.
+        let made = try std.sys.Fs.create_dir_mode(h, 448)
+        if move made is .Err(e) { if !std.sys.Fs.exists(h)? { fail move e } }
+    }
     std.sys.Fs.make_dir_all("$h/scans")?
     h
 }

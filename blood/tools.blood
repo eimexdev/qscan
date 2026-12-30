@@ -19,7 +19,7 @@ fn built_in(which: u32) -> std.bytes.Bytes needs { BuiltIn } {
 
 /// Where the program is, putting it there the first time. A system only runs programs from disk, so
 /// they live in qscan's own folder, and the ones an older qscan left go.
-fn tool(which: u32) -> str needs { BuiltIn, std.sys.Env, std.sys.Fs } fails { Oops, std.sys.IoError } {
+fn tool(which: u32) -> str needs { BuiltIn, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Oops, std.sys.IoError } {
     let all = "${make_home()?}/tools"
     let name = if which == DUMBPIPE { "dumbpipe" } else { "resvg" }
     let end = if std.os.target() is .Windows { ".exe" } else { "" }
@@ -30,12 +30,15 @@ fn tool(which: u32) -> str needs { BuiltIn, std.sys.Env, std.sys.Fs } fails { Oo
         // One that is still running can't be removed on Windows; the next time will do.
         if e.name != VERSION { let _ = try std.sys.Fs.remove_tree("$all/${e.name}") }
     }
-    let part = "$path.part"
-    if std.sys.Fs.exists(part)? { std.sys.Fs.remove(part)? }
+    // Another qscan may be doing the same right now, so each writes its own copy, and either will do.
+    let part = "$path.${secret()?[0..12]}"
     let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 448)?
     let wrote = try std.sys.Fs.write_all(file, built_in(which))
     std.sys.Fs.close(move file)?
     if move wrote is .Err(e) { fail move e }
-    std.sys.Fs.rename(part, path)?
+    if (try std.sys.Fs.rename(part, path)).is_err() {
+        std.sys.Fs.remove(part)?
+        if !std.sys.Fs.exists(path)? { fail Oops { why: "couldn't put $name in $all" } }
+    }
     path
 }
