@@ -1,0 +1,211 @@
+/// The raw LiDAR mesh: reading the phone's PLY, tidying it, ray casting, and writing it out.
+namespace qscan
+
+pub struct Mesh { verts: Vec<P3>, tris: Vec<Tri> }
+
+/// Why a mesh file could not be read.
+@derive(std.Show, std.Eq)
+pub struct BadMesh { why: str }
+
+pub fn f32_at(d: [u8], at: u64) -> f64 { std.f32.from_bits(u32_at(d, at)).to_f64() }
+
+fn u32_at(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() + d[at + 1].to_u32() * 256 + d[at + 2].to_u32() * 65536 + d[at + 3].to_u32() * 16777216
+}
+
+/// Reads the one PLY layout the app writes: float x/y/z per vertex, then a uchar count, three
+/// int indices and a uchar class per face, all little-endian.
+pub fn Mesh.from_ply(d: [u8]) -> Mesh fails { BadMesh } {
+    let mark = "end_header\n"
+    let end = std.bytes.find(d, 0, d.len(), mark)
+    if end == d.len() { fail BadMesh { why: "no PLY header" } }
+    let head = std.text.from_utf8_lossy(d[0..end])
+    if !head.contains("format binary_little_endian 1.0") { fail BadMesh { why: "not a binary little-endian PLY" } }
+    let nv: u64 = 0
+    let nf: u64 = 0
+    for line in head.lines() {
+        let words = line.split(" ")
+        if words.len() == 3 && words[0] == "element" {
+            let n = std.num.parse_u64(words[2]) ?? 0
+            if words[1] == "vertex" { nv = n }
+            if words[1] == "face" { nf = n }
+        }
+    }
+    let at = end + mark.len()
+    // Compare against what the file can hold before multiplying, so a bad header can't overflow.
+    let room = d.len() - at
+    if nv > room / 12 || nf > room / 14 || nv * 12 + nf * 14 != room { fail BadMesh { why: "PLY is truncated or has extra fields" } }
+    let verts: Vec<P3> = Vec.with_capacity(nv)
+    for i in 0..nv {
+        let p = at + i * 12
+        verts.push(P3 { x: f32_at(d, p), y: f32_at(d, p + 4), z: f32_at(d, p + 8) })
+    }
+    let tris: Vec<Tri> = Vec.with_capacity(nf)
+    let faces = at + nv * 12
+    for i in 0..nf {
+        let p = faces + i * 14
+        let t = Tri { a: u32_at(d, p + 1).to_u64(), b: u32_at(d, p + 5).to_u64(), c: u32_at(d, p + 9).to_u64() }
+        if d[p] != 3 || t.a >= nv || t.b >= nv || t.c >= nv { fail BadMesh { why: "PLY face $i is invalid" } }
+        tris.push(t)
+    }
+    Mesh { verts, tris }
+}
+
+pub fn Mesh.placed(move m: Mesh, f: Frame) -> Mesh {
+    for v in mut m.verts { v = f.to_plan(v) }
+    m
+}
+
+/// Merges vertices that share a millimetre (ARKit repeats them between its chunks).
+fn weld(m: Mesh) -> Mesh {
+    let seen: Map<(i64, i64, i64), u64> = Map.new()
+    let to: Vec<u64> = Vec.with_capacity(m.verts.len())
+    let verts: Vec<P3> = []
+    for v in m.verts {
+        let key = ((v.x * 1000.0).round().to_i64(), (v.y * 1000.0).round().to_i64(), (v.z * 1000.0).round().to_i64())
+        let id = seen.lookup(key) ?? verts.len()
+        if id == verts.len() {
+            seen.insert(key, id)
+            verts.push(v)
+        }
+        to.push(id)
+    }
+    let tris: Vec<Tri> = []
+    for t in m.tris {
+        let n = Tri { a: to[t.a], b: to[t.b], c: to[t.c] }
+        if n.a != n.b && n.b != n.c && n.c != n.a { tris.push(n) }
+    }
+    Mesh { verts, tris }
+}
+
+fn find_root(mut parent: Vec<u64>, start: u64) -> u64 {
+    let i = start
+    while parent[i] != i {
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    i
+}
+
+/// Welds seams, drops what the scanner saw beyond the room, and removes floating scraps of fewer
+/// than `min_piece` triangles.
+pub fn Mesh.clean(m: Mesh, lo: P3, hi: P3, min_piece: u64) -> Mesh {
+    let w = weld(m)
+    let kept: Vec<Tri> = []
+    for t in w.tris {
+        let c = w.verts[t.a].add(w.verts[t.b]).add(w.verts[t.c]).scale(1.0 / 3.0)
+        if c.x >= lo.x && c.y >= lo.y && c.z >= lo.z && c.x <= hi.x && c.y <= hi.y && c.z <= hi.z { kept.push(t) }
+    }
+    let parent: Vec<u64> = Vec.with_capacity(w.verts.len())
+    for i in 0..w.verts.len() { parent.push(i) }
+    for t in kept {
+        let a = find_root(mut parent, t.a)
+        let b = find_root(mut parent, t.b)
+        parent[b] = a
+        let c = find_root(mut parent, t.c)
+        parent[c] = a
+    }
+    let size: Vec<u64> = Vec.with_capacity(w.verts.len())
+    for _ in 0..w.verts.len() { size.push(0) }
+    for t in kept { size[find_root(mut parent, t.a)] += 1 }
+    let to: Map<u64, u64> = Map.new()
+    let out = Mesh { verts: [], tris: [] }
+    for t in kept {
+        if size[find_root(mut parent, t.a)] < min_piece { continue }
+        out.tris.push(Tri { a: carry(mut to, mut out.verts, w.verts, t.a), b: carry(mut to, mut out.verts, w.verts, t.b), c: carry(mut to, mut out.verts, w.verts, t.c) })
+    }
+    out
+}
+
+fn carry(mut to: Map<u64, u64>, mut verts: Vec<P3>, from: Vec<P3>, i: u64) -> u64 {
+    if to.lookup(i) is .Some(k) { return k }
+    let k = verts.len()
+    verts.push(from[i])
+    to.insert(i, k)
+    k
+}
+
+/// The nearest hit of a ray on the mesh, as a distance along `dir`.
+pub fn Mesh.cast(m: Mesh, from: P3, dir: P3) -> Option<f64> {
+    let best: Option<f64> = .None
+    for t in m.tris {
+        let a = m.verts[t.a]
+        let e1 = m.verts[t.b].sub(a)
+        let e2 = m.verts[t.c].sub(a)
+        let h = dir.cross(e2)
+        let det = e1.dot(h)
+        if det.abs() < 0.000000000001 { continue }
+        let s = from.sub(a)
+        let u = s.dot(h) / det
+        if u < 0.0 || u > 1.0 { continue }
+        let q = s.cross(e1)
+        let v = dir.dot(q) / det
+        if v < 0.0 || u + v > 1.0 { continue }
+        let d = e2.dot(q) / det
+        if d > 0.01 && d < (best ?? 1000000.0) { best = .Some(d) }
+    }
+    best
+}
+
+fn push_f32(mut o: std.bytes.Bytes, x: f64) { o.push_u32_le(x.to_f32().to_bits()) }
+
+/// Binary STL in millimetres, the unit CAD and slicers assume.
+pub fn Mesh.stl(m: Mesh) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(84 + m.tris.len() * 50)
+    for _ in 0..80u64 { o.push_byte(' ') }
+    o.push_u32_le(m.tris.len().to_u32())
+    for t in m.tris {
+        let a = m.verts[t.a]
+        let b = m.verts[t.b]
+        let c = m.verts[t.c]
+        let n = b.sub(a).cross(c.sub(a)).unit()
+        for p in [n, a.scale(1000.0), b.scale(1000.0), c.scale(1000.0)] {
+            push_f32(mut o, p.x)
+            push_f32(mut o, p.y)
+            push_f32(mut o, p.z)
+        }
+        o.push_u16_le(0)
+    }
+    o
+}
+
+/// Binary PLY in metres, Z up.
+pub fn Mesh.ply(m: Mesh) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(256 + m.verts.len() * 12 + m.tris.len() * 13)
+    o.push_str("ply\nformat binary_little_endian 1.0\nelement vertex ${m.verts.len()}\nproperty float x\nproperty float y\nproperty float z\n")
+    o.push_str("element face ${m.tris.len()}\nproperty list uchar int vertex_indices\nend_header\n")
+    for v in m.verts {
+        push_f32(mut o, v.x)
+        push_f32(mut o, v.y)
+        push_f32(mut o, v.z)
+    }
+    for t in m.tris {
+        o.push_byte(3)
+        for i in [t.a, t.b, t.c] { o.push_u32_le(i.to_u32()) }
+    }
+    o
+}
+
+/// Named OBJ groups, metres, Z up. One group per solid.
+pub fn obj(solids: Vec<Solid>) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(65536)
+    o.push_str("# qscan, metres, Z up\n")
+    let base: u64 = 1
+    for s in solids {
+        o.push_str("o ${s.name}\n")
+        for v in s.verts { o.push_str("v ${fixed(v.x, 4)} ${fixed(v.y, 4)} ${fixed(v.z, 4)}\n") }
+        for t in s.triangles() { o.push_str("f ${base + t.a} ${base + t.b} ${base + t.c}\n") }
+        base += s.verts.len()
+    }
+    o
+}
+
+pub fn Mesh.from_solids(solids: Vec<Solid>) -> Mesh {
+    let out = Mesh { verts: [], tris: [] }
+    for s in solids {
+        let base = out.verts.len()
+        for v in s.verts { out.verts.push(v) }
+        for t in s.triangles() { out.tris.push(Tri { a: base + t.a, b: base + t.b, c: base + t.c }) }
+    }
+    out
+}

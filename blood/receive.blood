@@ -1,0 +1,251 @@
+/// The transfer protocol. A phone opens one stream and sends a line of JSON; this side says what
+/// it already has, the phone sends the rest, and nothing counts until its SHA-256 matches.
+///
+///   phone  {"token":..,"op":"push","device":..,"scan":..,"files":[{"path":..,"size":..,"sha256":..}]}\n
+///   here   {"ok":true,"have":[bytes already here, per file]}\n
+///   phone  the missing bytes of each file, back to back
+///   here   {"ok":true,"have":[]}\n
+///
+/// A dropped transfer leaves `.part` files behind, so the next try carries on where it stopped.
+namespace qscan
+
+@derive(std.Json)
+pub struct Incoming { path: str, size: u64, sha256: str }
+
+@derive(std.Json)
+pub struct Hello { token: str, op: str, device: str, scan: str, files: Vec<Incoming> }
+
+@derive(std.Json)
+pub struct Answer { ok: bool, name: str = "", error: str = "", have: Vec<u64> = [] }
+
+pub const MAX_LINE: u64 = 1048576
+pub const MAX_FILE: u64 = 4294967296
+/// How long to wait for the next byte: briefly for strangers, patiently for a paired phone.
+pub const STRANGER_MS: u64 = 10000
+pub const FRIEND_MS: u64 = 60000
+
+/// Names the phone may use: plain relative paths, nothing hidden, nothing that climbs.
+pub fn safe_path(p: str) -> bool {
+    if p.is_empty() || p.len() > 200 { return false }
+    for part in p.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".") { return false }
+        // Windows takes these for devices, whatever comes after the dot.
+        let stem = std.text.lower(part.split(".")[0])
+        if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+        if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+            if !plain { return false }
+        }
+    }
+    true
+}
+
+pub fn safe_id(id: str) -> bool { safe_path(id) && !id.contains("/") && id != "latest" }
+
+pub fn Hello.problem(h: Hello) -> Option<str> {
+    if !safe_id(h.scan) { return .Some("bad scan id") }
+    if h.files.is_empty() || h.files.len() > 2000 { return .Some("bad file list") }
+    let seen: Set<str> = Set.new()
+    for f in h.files {
+        if !safe_path(f.path) || f.path.ends_with(".part") { return .Some("bad file name") }
+        // These belong to this side; a phone must not be able to replace someone's edits.
+        let low = std.text.lower(f.path)
+        if low == "plan.json" || low.starts_with("history") { return .Some("bad file name") }
+        if f.size > MAX_FILE || f.sha256.len() != 64 { return .Some("bad file entry") }
+        if !seen.insert(f.path.clone()) { return .Some("file listed twice") }
+    }
+    if h.files[h.files.len() - 1].path != "scan.json" { return .Some("scan.json must come last") }
+    .None
+}
+
+/// Reads whatever has arrived onto `into`, waiting up to `ms`. Zero means the other side is done.
+fn fill(fd: std.os.Fd, mut into: std.bytes.Bytes, ms: u64) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while true {
+        let got = try std.sys.Net.recv_upto(fd, mut into, 262144)
+        match got {
+            .Ok(n) => return n,
+            .Err(e) => {
+                if e.kind != .WouldBlock { fail e.clone() }
+                if std.sys.Clock.now() - start > ms * 1000000 { fail std.sys.io(.TimedOut, "phone") }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    0
+}
+
+fn read_line(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> str needs { std.sys.Net, std.sys.Clock } fails { Oops, std.sys.IoError } {
+    let from: u64 = 0
+    while true {
+        let nl = std.bytes.find_byte(buf, from, buf.len(), '\n')
+        if nl < buf.len() {
+            let line = std.text.from_utf8_lossy(buf.view_of()[0..nl])
+            buf.consume(nl + 1)
+            return line
+        }
+        from = buf.len()
+        if from > MAX_LINE { fail Oops { why: "request too long" } }
+        if fill(fd, mut buf, STRANGER_MS)? == 0 { fail Oops { why: "phone hung up" } }
+    }
+    ""
+}
+
+fn answer(fd: std.os.Fd, a: Answer) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, "${std.json.encode(a)}\n")?
+}
+
+pub fn hex(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in d {
+        out.push_byte(std.enc.hex_digit_lower(b.to_u64() / 16))
+        out.push_byte(std.enc.hex_digit_lower(b.to_u64() % 16))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn hash_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(1048576)
+    let at: u64 = 0
+    while true {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(fd, at, 1048576, mut chunk)?
+        if n == 0 { break }
+        h.update(chunk)
+        at += n
+    }
+    hex(h.finish())
+}
+
+/// How much of `f` is already here.
+fn have(dir: str, f: Incoming) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/${f.path}"
+    let part = part_path(dir, f)
+    if std.sys.Fs.exists(path)? {
+        if std.sys.Fs.stat(path)?.len == f.size && hash_file(path)? == f.sha256 {
+            if std.sys.Fs.exists(part)? { std.sys.Fs.remove(part)? }
+            return f.size
+        }
+    }
+    if !std.sys.Fs.exists(part)? { return 0 }
+    let n = std.sys.Fs.stat(part)?.len
+    if n > f.size { std.sys.Fs.remove(part)?; 0 } else { n }
+}
+
+/// Named by content, so a file that changed on the phone starts over.
+fn part_path(dir: str, f: Incoming) -> str { "$dir/${f.path}.${f.sha256[0..12]}.part" }
+
+/// Says how a transfer is going, on standard error: about once a second in a terminal, on one line
+/// that keeps changing, and every three seconds otherwise, for an agent to read.
+struct Meter { total: u64, done: u64, began: u64, last: u64, last_done: u64 }
+
+fn megabytes(n: u64) -> str { fixed(n.to_f64() / 1000000.0, 1) }
+
+fn Meter.add(mut m: Meter, n: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    m.done += n
+    let now = std.sys.Clock.now()
+    let live = std.sys.Stdio.is_tty(2)
+    let gap = now - m.last
+    if gap < if live { 1000000000 } else { 3000000000 } { return () }
+    let speed = (m.done - m.last_done).to_f64() / (gap.to_f64() / 1000000000.0)
+    let left = (m.total - m.done).to_f64() / speed.max(1.0)
+    let text = "Receiving: ${m.done * 100 / m.total}%, ${megabytes(m.done)} of ${megabytes(m.total)} MB, ${fixed(speed / 1000000.0, 1)} MB/s, ${fixed(left.ceil(), 0)} s left"
+    if live { let _ = try std.sys.Stdio.write_err_bytes("\r$text    ") } else { std.sys.Stdio.eprintln(text) }
+    m.last = now
+    m.last_done = m.done
+}
+
+fn Meter.end(m: Meter) needs { std.sys.Clock, std.sys.Stdio } {
+    let took = ((std.sys.Clock.now() - m.began).to_f64() / 1000000000.0).max(0.001)
+    if std.sys.Stdio.is_tty(2) { let _ = try std.sys.Stdio.write_err_bytes("\r") }
+    std.sys.Stdio.eprintln("Received ${megabytes(m.done)} MB in ${fixed(took, 1)} s, ${fixed(m.done.to_f64() / 1000000.0 / took, 1)} MB/s                    ")
+}
+
+/// Handles one phone connection.
+pub fn receive(fd: std.os.Fd, token: str, name: str, home: str) -> Got
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Oops, std.sys.IoError }
+{
+    let buf = std.bytes.Bytes.with_capacity(262144)
+    let line = read_line(fd, mut buf)?
+    let h = try { std.json.decode<Hello>(line)? } catch { _ => fail Oops { why: "not a qScan phone" } }
+    if !std.crypto.ct_eq(h.token, token) {
+        answer(fd, Answer { ok: false, error: "This phone isn't paired with $name. Run `qscan pair` there and scan the code again." })?
+        fail Oops { why: "refused ${h.device}: wrong pairing code" }
+    }
+    if h.op == "hello" {
+        answer(fd, Answer { ok: true, name: name.clone() })?
+        return .Phone
+    }
+    if h.op != "push" {
+        answer(fd, Answer { ok: false, error: "This computer needs a newer qscan." })?
+        fail Oops { why: "unknown request ${h.op}" }
+    }
+    if h.problem() is .Some(why) {
+        answer(fd, Answer { ok: false, error: why.clone() })?
+        fail Oops { why: why.clone() }
+    }
+
+    let dir = "$home/scans/${h.scan}"
+    std.sys.Fs.make_dir_all(dir)?
+    let got: Vec<u64> = []
+    for f in h.files { got.push(have(dir, f)?) }
+    answer(fd, Answer { ok: true, have: got.clone() })?
+    let total: u64 = 0
+    let here: u64 = 0
+    for i in 0..h.files.len() { total += h.files[i].size; here += got[i] }
+    let now = std.sys.Clock.now()
+    let meter = Meter { total: total - here, done: 0, began: now, last: now, last_done: 0 }
+    std.sys.Stdio.eprintln("Phone connected: ${h.files.len()} files, ${megabytes(total)} MB${if here > 0 { ", ${megabytes(here)} MB of it already here" } else { "" }}")
+
+    for i in 0..h.files.len() {
+        let f = h.files[i]
+        let path = "$dir/${f.path}"
+        // Whole and already in place, unless it is a finished `.part` still waiting for its check.
+        if got[i] == f.size && std.sys.Fs.exists(path)? && !std.sys.Fs.exists(part_path(dir, f))? { continue }
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir)?
+        take_file(fd, mut buf, part_path(dir, f), f.size - got[i], mut meter)?
+        if hash_file(part_path(dir, f))? != f.sha256 {
+            std.sys.Fs.remove(part_path(dir, f))?
+            answer(fd, Answer { ok: false, error: "${f.path} arrived damaged. Try again." })?
+            fail Oops { why: "${f.path} failed its checksum" }
+        }
+        std.sys.Fs.rename(part_path(dir, f), path)?
+    }
+    answer(fd, Answer { ok: true })?
+    meter.end()
+    .Scan
+}
+
+/// Reads and ignores the rest until the other side hangs up or goes quiet, for 20 seconds at most.
+fn wait_for_close(fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let rest = std.bytes.Bytes.new()
+    let began = std.sys.Clock.now()
+    while std.sys.Clock.now() - began < 20000000000 {
+        let n = try fill(fd, mut rest, 3000)
+        if (n.ok() ?? 0) == 0 { return () }
+        rest.clear()
+    }
+}
+
+fn take_file(fd: std.os.Fd, mut buf: std.bytes.Bytes, part: str, size: u64, mut meter: Meter)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Oops, std.sys.IoError }
+{
+    let file = std.sys.Fs.open(part, .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    let left = size
+    while left > 0 {
+        if buf.is_empty() {
+            if fill(fd, mut buf, FRIEND_MS)? == 0 { fail Oops { why: "phone disconnected; it will pick up where it left off" } }
+        }
+        let n = std.num.min(left, buf.len())
+        std.sys.Fs.write_all(file, buf.view_of()[0..n])?
+        buf.consume(n)
+        left -= n
+        meter.add(n)
+    }
+}

@@ -1,0 +1,62 @@
+namespace qscan.mesh_tests
+
+fn near(a: f64, b: f64) -> bool { (a - b).abs() < 0.001 }
+
+fn cube_ply(extra: bool) -> std.bytes.Bytes {
+    let box = qscan.prism("b", [qscan.P2 { x: 0.0, y: 0.0 }, qscan.P2 { x: 1.0, y: 0.0 }, qscan.P2 { x: 1.0, y: 1.0 }, qscan.P2 { x: 0.0, y: 1.0 }], 0.0, 1.0)
+    let m = qscan.Mesh.from_solids([move box])
+    let o = std.bytes.Bytes.new()
+    o.push_str("ply\nformat binary_little_endian 1.0\nelement vertex ${m.verts.len()}\nelement face ${m.tris.len()}\nend_header\n")
+    for v in m.verts { for x in [v.x, v.y, v.z] { o.push_u32_le(x.to_f32().to_bits()) } }
+    for t in m.tris {
+        o.push_byte(3)
+        for i in [t.a, t.b, t.c] { o.push_u32_le(i.to_u32()) }
+        o.push_byte(1)
+    }
+    if extra { o.push_byte(0) }
+    o
+}
+
+test "a PLY from the phone reads back, and a damaged one is refused" {
+    let m = qscan.Mesh.from_ply(cube_ply(false))?
+    assert m.verts.len() == 8 && m.tris.len() == 12
+    let bad = try qscan.Mesh.from_ply(cube_ply(true))
+    assert bad.is_err()
+}
+
+test "a ray stops at the first surface" {
+    let m = qscan.Mesh.from_ply(cube_ply(false))?
+    let d = m.cast(qscan.P3 { x: 0.4, y: 0.3, z: 3.0 }, qscan.P3 { x: 0.0, y: 0.0, z: 0.0 - 1.0 }) ?? 0.0
+    assert near(d, 2.0)
+    assert m.cast(qscan.P3 { x: 5.0, y: 0.3, z: 3.0 }, qscan.P3 { x: 0.0, y: 0.0, z: 0.0 - 1.0 }).is_none()
+}
+
+test "scraps are dropped" {
+    let m = qscan.Mesh.from_ply(cube_ply(false))?
+    let n = m.verts.len()
+    for p in [(3.0f64, 3.0f64), (3.1, 3.0), (3.0, 3.1)] { m.verts.push(qscan.P3 { x: p.0, y: p.1, z: 1.0 }) }
+    m.tris.push(qscan.Tri { a: n, b: n + 1, c: n + 2 })
+    let c = m.clean(qscan.P3 { x: -9.0, y: -9.0, z: -9.0 }, qscan.P3 { x: 9.0, y: 9.0, z: 9.0 }, 5)
+    assert c.tris.len() == 12 && c.verts.len() == 8
+}
+
+test "projecting a point and casting its pixel agree" {
+    let p = qscan.Photo {
+        file: "a.jpg", width: 1080, height: 1440, fx: 1000.0, fy: 1000.0, cx: 540.0, cy: 720.0,
+        transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 2.0, 5.0, 1.0],
+    }
+    let at = qscan.P3 { x: 1.3, y: 1.8, z: 3.0 }
+    let .Some(px) = p.project(at) else { assert false; return }
+    // Right of centre and below it.
+    assert px.x == 690.0 && px.y == 820.0
+    let back = qscan.origin4(p.transform).add(p.ray(px.x, px.y).scale(at.sub(qscan.origin4(p.transform)).len()))
+    assert near(back.x, at.x) && near(back.y, at.y) && near(back.z, at.z)
+    assert p.project(qscan.P3 { x: 1.0, y: 2.0, z: 9.0 }).is_none()
+}
+
+test "plan space and scan space are inverses" {
+    let f = qscan.Frame { angle_deg: 33.0, dx: 1.5, dy: 0.0 - 2.0, floor: 0.0 - 1.4 }
+    let p = qscan.P3 { x: 0.3, y: 0.0 - 0.7, z: 2.0 }
+    let q = f.to_scan(f.to_plan(p))
+    assert near(p.x, q.x) && near(p.y, q.y) && near(p.z, q.z)
+}

@@ -1,0 +1,111 @@
+namespace qscan.phone_tests
+
+fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+fn zeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+fn blank(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..n { v.push(0) }
+    v
+}
+
+/// A pose turned `deg` around the vertical, standing at x, y, z.
+fn pose(deg: f64, x: f32, y: f32, z: f32) -> Vec<f32> {
+    let c = qscan.radians(deg).cos().to_f32()
+    let s = qscan.radians(deg).sin().to_f32()
+    [c, 0.0, 0.0 - s, 0.0, 0.0, 1.0, 0.0, 0.0, s, 0.0, c, 0.0, x, y, z, 1.0]
+}
+
+test "text that doesn't fit is measured, not cut" {
+    let room = std.bytes.of_str(std.json.encode(qscan.sample.room()))
+    let small = blank(10)
+    let n = qscan.phone.drawing(room, 0, mut small)
+    assert n > 10 && small[0] == 0
+    let big = blank(n.to_u64())
+    assert qscan.phone.drawing(room, 0, mut big) == n
+    assert big[0] == '{'
+    assert qscan.phone.drawing(std.bytes.of_str("{}"), 0, mut big) == -1
+}
+
+test "an upright photo sees the same world as the sideways sensor" {
+    let at = pose(40.0, 1.0, 1.5, -2.0)
+    let k: Vec<f32> = [1400.0, 0.0, 0.0, 0.0, 1410.0, 0.0, 970.0, 700.0, 1.0]
+    let o: Vec<f64> = []
+    for _ in 0..21u64 { o.push(0.0) }
+    qscan.phone.upright(k, 1920.0, 1440.0, at, 1080.0, mut o)
+    let t: Vec<f64> = []
+    for i in 0..16u64 { t.push(o[5 + i]) }
+    let photo = qscan.Photo { file: "x", width: 1080, height: o[4].to_u64(), fx: o[0], fy: o[1], cx: o[2], cy: o[3], transform: move t }
+    assert photo.height == 1440
+    let m: Vec<f64> = []
+    for x in at { m.push(x.to_f64()) }
+    let world = qscan.apply4(m, qscan.P3 { x: 0.4, y: -0.3, z: -2.5 })
+    // The sensor's pixel, then a quarter turn clockwise.
+    let u = 970.0 + 1400.0 * 0.4 / 2.5
+    let v = 700.0 + 1410.0 * 0.3 / 2.5
+    let .Some(px) = photo.project(world) else { assert false; return }
+    assert near(px.x, (1440.0 - v) * 0.75, 0.6) && near(px.y, u * 0.75, 0.6)
+}
+
+test "edges behind the camera are dropped and those passing it are trimmed" {
+    let id = pose(0.0, 0.0, 0.0, 0.0)
+    let lens: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, -0.1, 0.0]
+    let out = zeros(15)
+    let edges: Vec<f32> = [
+        0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 2.0,
+        1.0, 0.0, 0.0, -1.0, 0.5, 0.5, -1.0,
+        2.0, 0.0, 0.0, -2.0, 0.3, 0.0, 5.0,
+    ]
+    assert qscan.phone.project(edges, id, lens, 200.0, 100.0, mut out) == 10
+    assert out[0] == 1.0 && near(out[1].to_f64(), 100.0, 0.01) && near(out[2].to_f64(), 50.0, 0.01)
+    assert near(out[3].to_f64(), 150.0, 0.01) && near(out[4].to_f64(), 25.0, 0.01)
+    assert out[5] == 2.0 && out[8] > 100.0 && out[8] < 10000.0
+}
+
+test "photos wait for a steady new view" {
+    let a = pose(0.0, 0.0, 0.0, 0.0)
+    let none = zeros(0)
+    assert qscan.phone.photo_due(a, a, none, 0.016)
+    assert !qscan.phone.photo_due(a, a, a, 0.016)
+    assert qscan.phone.photo_due(pose(0.0, 0.6, 0.0, 0.0), pose(0.0, 0.6, 0.0, 0.0), a, 0.016)
+    assert qscan.phone.photo_due(pose(30.0, 0.0, 0.0, 0.0), pose(30.0, 0.0, 0.0, 0.0), a, 0.016)
+    assert !qscan.phone.photo_due(pose(30.0, 0.0, 0.0, 0.0), pose(28.0, 0.0, 0.0, 0.0), a, 0.016)
+}
+
+test "a mesh written piece by piece reads back" {
+    let v = std.bytes.Bytes.new()
+    // Two spare floats a point, as a stride wider than the point.
+    for x in [0.0f32, 0.0, 0.0, 9.0, 1.0, 0.0, 0.0, 9.0, 0.0, 0.0, 1.0, 9.0] { v.push_u32_le(x.to_bits()) }
+    let tri: Vec<u32> = [0, 1, 2]
+    let file = blank(400)
+    let head = qscan.phone.mesh_header(6, 2, mut file).to_u64()
+    let ply = std.bytes.Bytes.new()
+    ply.push_bytes(file[0..head])
+    let faces = std.bytes.Bytes.new()
+    for i in 0..2u64 {
+        let p = blank(36)
+        let f = blank(14)
+        assert qscan.phone.mesh_piece(pose(0.0, i.to_f32(), 0.5, 0.0), v.view_of(), 16, tri, [7u8], 1, (i * 3).to_u32(), mut p, mut f)
+        ply.push_bytes(p)
+        faces.push_bytes(f)
+    }
+    ply.push_bytes(faces.view_of())
+    let counts: Vec<u64> = [0, 0]
+    let empty: Vec<f32> = []
+    let empty2: Vec<f32> = []
+    let none: Vec<u32> = []
+    assert qscan.phone.mesh_read(ply.view_of(), mut counts, mut empty, mut empty2, mut none)
+    assert counts[0] == 6 && counts[1] == 2
+    let points = zeros(18)
+    let normals = zeros(18)
+    let index: Vec<u32> = [0, 0, 0, 0, 0, 0]
+    assert qscan.phone.mesh_read(ply.view_of(), mut counts, mut points, mut normals, mut index)
+    assert points[12] == 2.0 && points[13] == 0.5 && index[5] == 5
+    assert near(normals[1].to_f64().abs(), 1.0, 0.001)
+    assert !qscan.phone.mesh_read(ply.view_of()[0..ply.len() - 1], mut counts, mut points, mut normals, mut index)
+}

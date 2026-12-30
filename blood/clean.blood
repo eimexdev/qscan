@@ -1,0 +1,166 @@
+/// Tidies a scanned plan the way a drafter would: square walls, closed corners, one ceiling height.
+namespace qscan
+
+/// Walls and objects within this many degrees of square get squared.
+pub const SQUARE_WITHIN: f64 = 10.0
+/// Wall ends within this distance are one corner.
+pub const CORNER_WITHIN: f64 = 0.35
+
+/// Returns one line per kind of change made.
+pub fn Plan.clean(mut p: Plan) -> Vec<str> {
+    let notes: Vec<str> = []
+
+    let squared: u64 = 0
+    for i in 0..p.walls.len() {
+        let a = p.walls[i].a()
+        let b = p.walls[i].b()
+        let d = b.sub(a)
+        let deg = degrees(d.y.atan2(d.x))
+        let target = (deg / 90.0).round() * 90.0
+        let off = (deg - target).abs()
+        if off > 0.01 && off <= SQUARE_WITHIN {
+            // Round the middle first, or the two ends can round to opposite sides of a tie.
+            let mid = pt(vec2(a.add(b).scale(0.5)))
+            let half = P2 { x: d.len() / 2.0, y: 0.0 }.rotate(radians(target))
+            p.walls[i].start = vec2(mid.sub(half))
+            p.walls[i].end = vec2(mid.add(half))
+            squared += 1
+        }
+    }
+    if squared > 0 { notes.push("squared ${count(squared, "wall")}") }
+
+    let joined = join_corners(mut p.walls)
+    if joined > 0 { notes.push("closed ${count(joined, "corner")}") }
+
+    let leveled = level_heights(mut p.walls)
+    if leveled > 0 { notes.push("matched the height of ${count(leveled, "wall")}") }
+
+    let turned: u64 = 0
+    for i in 0..p.objects.len() {
+        let deg = p.objects[i].rotation
+        let target = (deg / 90.0).round() * 90.0
+        let off = (deg - target).abs()
+        if off > 0.01 && off <= SQUARE_WITHIN {
+            p.objects[i].rotation = fold_deg(target)
+            turned += 1
+        }
+    }
+    if turned > 0 { notes.push("squared ${count(turned, "object")}") }
+
+    let loop_ = wall_loop(p.walls)
+    if loop_.len() >= 3 {
+        let floor: Vec<Vec<f64>> = []
+        for c in loop_ { floor.push(vec2(c)) }
+        if !same_outline(floor, p.floor) {
+            p.floor = move floor
+            notes.push("redrew the floor to follow the walls")
+        }
+    }
+    notes
+}
+
+pub fn count(n: u64, thing: str) -> str { if n == 1 { "1 $thing" } else { "$n ${thing}s" } }
+
+@derive(Copy)
+struct Corner { i: u64, i_end: bool, j: u64, j_end: bool, at: P2, gap: f64 }
+
+fn wall_tip(w: Wall, end: bool) -> P2 { if end { w.b() } else { w.a() } }
+
+/// Pulls nearby wall ends to where the walls actually cross, closest pairs first.
+fn join_corners(mut walls: Vec<Wall>) -> u64 {
+    let found: Vec<Corner> = []
+    for i in 0..walls.len() {
+        for j in i + 1..walls.len() {
+            for k in 0..4u64 {
+                let i_end = k % 2 == 1
+                let j_end = k >= 2
+                let p = wall_tip(walls[i], i_end)
+                let q = wall_tip(walls[j], j_end)
+                let gap = p.dist(q)
+                if gap <= CORNER_WITHIN {
+                    if line_cross(p, walls[i].dir(), q, walls[j].dir()) is .Some(at) {
+                        if at.dist(p) <= CORNER_WITHIN && at.dist(q) <= CORNER_WITHIN {
+                            found.push(Corner { i, i_end, j, j_end, at, gap })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.sort_by({ (a: Corner, b: Corner) -> Ordering => cmp_f64(a.gap, b.gap) })
+    let used: Set<u64> = Set.new()
+    let moved: u64 = 0
+    for c in found {
+        let ki = c.i * 2 + if c.i_end { 1u64 } else { 0u64 }
+        let kj = c.j * 2 + if c.j_end { 1u64 } else { 0u64 }
+        if used.contains(ki) || used.contains(kj) { continue }
+        let first = walls[c.i].clone()
+        let second = walls[c.j].clone()
+        move_tip(mut first, c.i_end, c.at)
+        move_tip(mut second, c.j_end, c.at)
+        // A corner that would leave a door hanging past the end of its wall stays as it was.
+        if !first.holds_openings() || !second.holds_openings() { continue }
+        let _ = used.insert(ki)
+        let _ = used.insert(kj)
+        if c.gap > 0.0005 || c.at.dist(wall_tip(walls[c.i], c.i_end)) > 0.0005 { moved += 1 }
+        walls[c.i] = move first
+        walls[c.j] = move second
+    }
+    moved
+}
+
+fn Wall.holds_openings(w: Wall) -> bool {
+    let len = w.length()
+    len > 0.02 && w.openings.all({ o => o.offset >= 0.0 && o.offset <= len })
+}
+
+/// Moves one end of `w`, keeping its openings where they are in the room.
+fn move_tip(mut w: Wall, end: bool, to: P2) {
+    if end {
+        w.end = vec2(to)
+    } else {
+        let shift = to.sub(w.a()).dot(w.dir())
+        w.start = vec2(to)
+        for o in mut w.openings { o.offset = mm(o.offset - shift) }
+    }
+}
+
+fn level_heights(mut walls: Vec<Wall>) -> u64 {
+    if walls.is_empty() { return 0 }
+    let hs: Vec<f64> = []
+    for w in walls { hs.push(w.height) }
+    hs.sort_by({ (a: f64, b: f64) -> Ordering => cmp_f64(a, b) })
+    let mid = hs[hs.len() / 2]
+    let n: u64 = 0
+    for i in 0..walls.len() {
+        let off = (walls[i].height - mid).abs()
+        if off > 0.0005 && off < 0.12 {
+            walls[i].height = mid
+            n += 1
+        }
+    }
+    n
+}
+
+/// The corners of the walls when they form one closed ring, else empty.
+fn wall_loop(walls: Vec<Wall>) -> Vec<P2> {
+    if walls.len() < 3 { return [] }
+    let out: Vec<P2> = [walls[0].a()]
+    let at = walls[0].b()
+    for _ in 1..walls.len() {
+        let next: Option<u64> = .None
+        for i in 0..walls.len() {
+            if walls[i].a().dist(at) < 0.002 { next = .Some(i) }
+        }
+        let .Some(i) = next else { return [] }
+        if i == 0 { return [] }
+        out.push(at)
+        at = walls[i].b()
+    }
+    if at.dist(walls[0].a()) < 0.002 { out } else { [] }
+}
+
+fn same_outline(a: Vec<Vec<f64>>, b: Vec<Vec<f64>>) -> bool {
+    if a.len() != b.len() { return false }
+    a.all({ p => b.any({ q => pt(p).dist(pt(q)) < 0.002 }) })
+}

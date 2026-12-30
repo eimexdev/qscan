@@ -1,0 +1,117 @@
+/// Small 2D/3D geometry helpers. Plan space is metres, Z up, floor at z = 0.
+namespace qscan
+
+@derive(Copy, std.Eq, std.Show)
+pub struct P2 { x: f64, y: f64 }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct P3 { x: f64, y: f64, z: f64 }
+
+pub fn P2.add(a: P2, b: P2) -> P2 { P2 { x: a.x + b.x, y: a.y + b.y } }
+pub fn P2.sub(a: P2, b: P2) -> P2 { P2 { x: a.x - b.x, y: a.y - b.y } }
+pub fn P2.scale(a: P2, k: f64) -> P2 { P2 { x: a.x * k, y: a.y * k } }
+pub fn P2.dot(a: P2, b: P2) -> f64 { a.x * b.x + a.y * b.y }
+pub fn P2.cross(a: P2, b: P2) -> f64 { a.x * b.y - a.y * b.x }
+pub fn P2.len(a: P2) -> f64 { (a.x * a.x + a.y * a.y).sqrt() }
+pub fn P2.dist(a: P2, b: P2) -> f64 { a.sub(b).len() }
+/// The perpendicular on the right of `a`.
+pub fn P2.right(a: P2) -> P2 { P2 { x: a.y, y: 0.0 - a.x } }
+pub fn P2.unit(a: P2) -> P2 {
+    let n = a.len()
+    if n < 0.000000001 { P2 { x: 1.0, y: 0.0 } } else { a.scale(1.0 / n) }
+}
+pub fn P2.rotate(a: P2, radians: f64) -> P2 {
+    let c = radians.cos()
+    let s = radians.sin()
+    P2 { x: a.x * c - a.y * s, y: a.x * s + a.y * c }
+}
+
+pub fn P3.add(a: P3, b: P3) -> P3 { P3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn P3.sub(a: P3, b: P3) -> P3 { P3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn P3.scale(a: P3, k: f64) -> P3 { P3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+pub fn P3.dot(a: P3, b: P3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn P3.cross(a: P3, b: P3) -> P3 {
+    P3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+pub fn P3.len(a: P3) -> f64 { a.dot(a).sqrt() }
+pub fn P3.unit(a: P3) -> P3 {
+    let n = a.len()
+    if n < 0.000000001 { P3 { x: 0.0, y: 0.0, z: 1.0 } } else { a.scale(1.0 / n) }
+}
+
+/// Where the infinite lines `p + t*d` and `q + s*e` cross, or `.None` when nearly parallel.
+pub fn line_cross(p: P2, d: P2, q: P2, e: P2) -> Option<P2> {
+    let den = d.unit().cross(e.unit())
+    if den.abs() < 0.05 { return .None }
+    let t = q.sub(p).cross(e) / d.cross(e)
+    .Some(p.add(d.scale(t)))
+}
+
+/// Twice-signed-area / 2: positive when `poly` runs counter-clockwise.
+pub fn poly_area(poly: Vec<P2>) -> f64 {
+    let n = poly.len()
+    let total = 0.0
+    for i in 0..n {
+        total = total + poly[i].cross(poly[(i + 1) % n])
+    }
+    total / 2.0
+}
+
+pub fn poly_contains(poly: Vec<P2>, p: P2) -> bool {
+    let n = poly.len()
+    let inside = false
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        if (a.y > p.y) != (b.y > p.y) {
+            let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x)
+            if p.x < x { inside = !inside }
+        }
+    }
+    inside
+}
+
+/// Counter-clockwise convex hull (Andrew's monotone chain).
+pub fn convex_hull(points: Vec<P2>) -> Vec<P2> {
+    let ps = points.clone()
+    ps.sort_by({ (a: P2, b: P2) -> Ordering => if a.x == b.x { cmp_f64(a.y, b.y) } else { cmp_f64(a.x, b.x) } })
+    if ps.len() < 3 { return ps }
+    let hull: Vec<P2> = []
+    for p in ps { hull_push(mut hull, 1, p) }
+    let floor = hull.len()
+    for k in 1..ps.len() { hull_push(mut hull, floor, ps[ps.len() - 1 - k]) }
+    let _ = hull.pop() ?? P2 { x: 0.0, y: 0.0 }
+    hull
+}
+
+priv fn hull_push(mut hull: Vec<P2>, floor: u64, p: P2) {
+    while hull.len() > floor {
+        let a = hull[hull.len() - 2]
+        let b = hull[hull.len() - 1]
+        if b.sub(a).cross(p.sub(a)) > 0.0 { break }
+        let _ = hull.pop() ?? p
+    }
+    hull.push(p)
+}
+
+pub fn cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+pub fn degrees(r: f64) -> f64 { r * 180.0 / std.f64.PI }
+pub fn radians(d: f64) -> f64 { d * std.f64.PI / 180.0 }
+
+/// `x` to the nearest millimetre, so plans stay readable and diffs stay small.
+pub fn mm(x: f64) -> f64 {
+    let r = (x * 1000.0).round() / 1000.0
+    if r == 0.0 { 0.0 } else { r }
+}
+
+/// `x` with `decimals` places.
+pub fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(if x == 0.0 { 0.0 } else { x }, decimals) }
+
+/// An angle folded into (-180, 180].
+pub fn fold_deg(d: f64) -> f64 {
+    let r = d - 360.0 * (d / 360.0).round()
+    if r <= 0.0 - 180.0 { r + 360.0 } else { r }
+}

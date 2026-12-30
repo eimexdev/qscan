@@ -1,0 +1,50 @@
+/// The photos taken during a scan, each with the camera's exact position, so a pixel can be turned
+/// into a place in the room.
+namespace qscan
+
+/// `transform` is the camera's pose in ARKit space (X right, Y up, looking down -Z), column-major.
+@derive(std.Json)
+pub struct Photo {
+    file: str,
+    width: u64,
+    height: u64,
+    fx: f64,
+    fy: f64,
+    cx: f64,
+    cy: f64,
+    transform: Vec<f64>,
+}
+
+/// The world-space ray through pixel (`u`, `v`), measured from the photo's top-left corner.
+pub fn Photo.ray(p: Photo, u: f64, v: f64) -> P3 {
+    let d = P3 { x: (u - p.cx) / p.fx, y: 0.0 - (v - p.cy) / p.fy, z: 0.0 - 1.0 }
+    let m = p.transform
+    P3 {
+        x: m[0] * d.x + m[4] * d.y + m[8] * d.z,
+        y: m[1] * d.x + m[5] * d.y + m[9] * d.z,
+        z: m[2] * d.x + m[6] * d.y + m[10] * d.z,
+    }.unit()
+}
+
+@derive(Copy, std.Json)
+pub struct Pixel { x: f64, y: f64, distance: f64 }
+
+/// Where an ARKit-space point lands in the photo, or `.None` when it is out of frame.
+pub fn Photo.project(p: Photo, at: P3) -> Option<Pixel> {
+    let m = p.transform
+    let d = at.sub(origin4(m))
+    let x = d.x * m[0] + d.y * m[1] + d.z * m[2]
+    let y = d.x * m[4] + d.y * m[5] + d.z * m[6]
+    let z = 0.0 - (d.x * m[8] + d.y * m[9] + d.z * m[10])
+    if z < 0.1 { return .None }
+    let u = p.cx + p.fx * x / z
+    let v = p.cy - p.fy * y / z
+    if u < 0.0 || v < 0.0 || u > p.width.to_f64() || v > p.height.to_f64() { return .None }
+    .Some(Pixel { x: u.round(), y: v.round(), distance: mm(z) })
+}
+
+/// Plan space back to ARKit space.
+pub fn Frame.to_scan(f: Frame, p: P3) -> P3 {
+    let q = P2 { x: p.x - f.dx, y: p.y - f.dy }.rotate(0.0 - radians(f.angle_deg))
+    P3 { x: q.x, y: p.z + f.floor, z: 0.0 - q.y }
+}

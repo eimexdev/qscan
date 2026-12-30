@@ -1,0 +1,89 @@
+namespace qscan.naming_tests
+
+fn thing(category: str, w: f64, h: f64, d: f64, x: f64, z: f64, move attributes: Vec<str>) -> qscan.Thing {
+    qscan.Thing {
+        id: "$category-$x", category: category.clone(), size: [w, h, d],
+        transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, h / 2.0, z, 1.0],
+        confidence: "high", attributes: move attributes, name: .None,
+    }
+}
+
+fn alone(move o: qscan.Thing) -> qscan.Room { qscan.Room { version: 1, surfaces: [], objects: [move o], sections: [] } }
+
+fn tall() -> qscan.Thing { thing("storage", 0.9, 1.9, 0.4, 0.0, 0.0, []) }
+fn low() -> qscan.Thing { thing("storage", 1.2, 0.8, 0.5, 0.0, 0.0, []) }
+
+fn named(move o: qscan.Thing, answers: Vec<str>) -> str { alone(move o).settle(0, answers, 0) ?? "nothing" }
+
+test "answers become names, whatever words they come in" {
+    assert named(tall(), ["A wooden Bookcase."]) == "bookshelf"
+    assert named(tall(), ["armoire"]) == "wardrobe"
+    assert named(tall(), ["shoe rack"]) == "shoe rack"
+    assert named(tall(), ["Wicker storage basket"]) == "storage"
+    assert named(low(), ["chest of drawers", "tv stand", "Dresser"]) == "dresser"
+    assert named(low(), ["cat", "television", "tv stand"]) == "TV stand"
+    assert named(thing("table", 1.4, 0.74, 0.8, 0.0, 0.0, []), ["plate", "Kitchen table", "table"]) == "dining table"
+    assert named(thing("chair", 0.6, 0.9, 0.6, 0.0, 0.0, []), ["wicker chair"]) == "chair"
+}
+
+test "a name has to fit the size" {
+    // Too low for a wardrobe, too tall for a coffee table.
+    assert named(thing("storage", 0.5, 0.6, 0.4, 0.0, 0.0, []), ["wardrobe", "nightstand"]) == "nightstand"
+    assert named(thing("table", 1.4, 0.75, 0.8, 0.0, 0.0, []), ["coffee table", "coffee table", "dining table"]) == "dining table"
+}
+
+test "a cabinet beside an oven is a kitchen cabinet" {
+    let r = qscan.Room { version: 1, surfaces: [], sections: [], objects: [
+        thing("storage", 2.0, 0.9, 0.6, 0.0, 0.0, []), thing("oven", 0.6, 0.9, 0.6, 1.3, 0.0, []), thing("storage", 2.0, 0.9, 0.6, 9.0, 0.0, []),
+    ] }
+    assert r.settle(0, ["trash can", "cabinet"], 0) == .Some("kitchen cabinet")
+    assert r.settle(2, ["trash can", "cabinet"], 0) == .Some("cabinet")
+}
+
+test "asking stops once the answer can't change" {
+    let r = alone(thing("storage", 1.2, 0.8, 0.5, 0.0, 0.0, []))
+    assert r.settle(0, ["dresser"], 2).is_none()
+    assert r.settle(0, ["dresser", "dresser"], 1) == .Some("dresser")
+    assert r.settle(0, ["dresser", "sideboard"], 1).is_none()
+    // The clearest photo breaks a tie.
+    assert named(thing("storage", 1.2, 0.8, 0.5, 0.0, 0.0, []), ["dresser", "sideboard", "cabinet"]) == "dresser"
+}
+
+test "with no useful answer the scanner's own word stands" {
+    assert named(thing("storage", 0.9, 1.9, 0.4, 0.0, 0.0, ["shelf"]), ["cat", ""]) == "shelf"
+    assert named(thing("storage", 0.9, 1.9, 0.4, 0.0, 0.0, []), []) == "storage"
+    assert named(thing("table", 0.9, 0.7, 0.9, 0.0, 0.0, ["dining", "rectangular"]), ["table"]) == "dining table"
+    assert named(thing("chair", 0.6, 1.0, 0.6, 0.0, 0.0, ["swivel", "star"]), []) == "office chair"
+}
+
+/// A photo from `x`, `z` at eye height, looking along -Z.
+fn photo(file: str, x: f64, z: f64) -> qscan.Photo {
+    qscan.Photo {
+        file: file.clone(), width: 1080, height: 1440, fx: 1000.0, fy: 1000.0, cx: 540.0, cy: 720.0,
+        transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, 1.0, z, 1.0],
+    }
+}
+
+test "the clearest photos are picked, and things in the way count against them" {
+    let shelf = thing("storage", 0.8, 1.8, 0.4, 0.0, 0.0, [])
+    let sofa = thing("sofa", 1.8, 1.5, 0.8, 0.0, 3.6, [])
+    let r = qscan.Room { version: 1, surfaces: [], objects: [move shelf, move sofa], sections: [] }
+    let looks = r.looks([photo("behind-sofa.jpg", 0.0, 4.6), photo("clear.jpg", 0.0, 2.6), photo("elsewhere.jpg", 6.0, 2.6), photo("past.jpg", 0.0, -2.0)])
+    assert looks.len() == 2
+    assert looks[0].views[0].file == "clear.jpg"
+    assert !looks[0].views.any({ v => v.file == "elsewhere.jpg" || v.file == "past.jpg" })
+    let v = looks[0].views[0]
+    // The whole shelf is inside the part to look at, with room to spare.
+    assert v.x < 540.0 - 400.0 / 2.4 && v.x + v.width > 540.0 + 400.0 / 2.4 && v.x >= 0.0 && v.y + v.height <= 1440.0
+    assert looks[0].ask.contains("0.8 m wide") && looks[0].ask.contains("bookshelf") && !looks[0].ask.contains("nightstand")
+}
+
+test "a name shows up in the plan, and is not asked for twice" {
+    let r = qscan.sample.room()
+    r.objects[0].name = .Some("desk")
+    r.objects[1].name = .Some("Wall")
+    let p = qscan.Plan.from_room(r)
+    assert p.objects[0].label == "desk" && p.objects[0].id == "desk-1" && p.objects[0].category == "table"
+    assert p.objects[1].label == "Wall" && p.problems().is_empty()
+    for l in r.looks([]) { assert l.ask.is_empty() }
+}

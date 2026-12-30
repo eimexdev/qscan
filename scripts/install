@@ -1,0 +1,19 @@
+#!/bin/sh
+# Builds the qscan command on macOS or Linux and puts it in ~/.local/bin, with the tools it uses.
+set -e
+cd "$(dirname "$0")/.."
+bin="$HOME/.local/bin"
+mkdir -p build "$bin"
+PATH="$HOME/.blood/bin:$bin:$PATH"
+command -v blood >/dev/null || { echo "Blood is missing: https://github.com/anomalyco/blood" >&2; exit 1; }
+if ! command -v dumbpipe >/dev/null || { [ "$(uname)" = Linux ] && ! command -v resvg >/dev/null; }; then
+    case "$(uname)-$(uname -m)" in
+        Darwin-arm64) scripts/fetch-tools macos-aarch64 "$bin" ;;
+        *) scripts/fetch-tools "linux-$(uname -m)" "$bin" ;;
+    esac
+fi
+(cd blood && blood build -o ../build/qscan)
+# Replaced in one step, so a receiver that is running keeps its old copy until it restarts.
+cp build/qscan "$bin/.qscan.new"
+mv "$bin/.qscan.new" "$bin/qscan"
+echo "Installed $bin/qscan. Next: qscan pair"

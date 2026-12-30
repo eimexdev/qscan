@@ -1,0 +1,57 @@
+/// A small made-up room for tests: 4 x 3 m, turned 20 degrees, with corners that don't quite meet.
+namespace qscan.sample
+
+fn upright(x: f64, y: f64, z: f64, turn_deg: f64) -> Vec<f64> {
+    let t = qscan.radians(turn_deg)
+    let c = t.cos()
+    let s = t.sin()
+    // Spin the whole room 20 degrees around the vertical, as a phone would see it.
+    let k = qscan.radians(20.0)
+    let wx = x * k.cos() + z * k.sin()
+    let wz = z * k.cos() - x * k.sin()
+    let c2 = c * k.cos() - s * k.sin()
+    let s2 = s * k.cos() + c * k.sin()
+    [c2, 0.0, 0.0 - s2, 0.0, 0.0, 1.0, 0.0, 0.0, s2, 0.0, c2, 0.0, wx, y, wz, 1.0]
+}
+
+fn surface(id: str, kind: str, parent: Option<str>, w: f64, h: f64, move at: Vec<f64>) -> qscan.Surface {
+    let own: Option<str> = if parent is .Some(p) { .Some(p.clone()) } else { .None }
+    qscan.Surface {
+        id: id.clone(), kind: kind.clone(), parent: move own, size: [w, h, 0.0], transform: move at,
+        corners: [], confidence: "high", curve: .None,
+    }
+}
+
+pub fn room() -> qscan.Room {
+    let floor_y = 0.0 - 1.4
+    let mid = floor_y + 1.2
+    let surfaces: Vec<qscan.Surface> = [
+        surface("n", "wall", .None, 3.95, 2.4, upright(0.0, mid, 0.0 - 1.5, 0.0)),
+        surface("s", "wall", .None, 4.0, 2.42, upright(0.0, mid + 0.01, 1.5, 2.0)),
+        surface("e", "wall", .None, 2.9, 2.4, upright(2.0, mid, 0.0, 90.0)),
+        surface("w", "wall", .None, 3.0, 2.4, upright(0.0 - 2.0, mid, 0.0, 90.0)),
+        surface("d", "door", .Some("s"), 0.9, 2.0, upright(1.0, floor_y + 1.0, 1.5, 2.0)),
+        surface("o", "opening", .Some("s"), 1.0, 2.1, upright(1.0, floor_y + 1.05, 1.5, 2.0)),
+        surface("v", "window", .Some("n"), 1.2, 1.0, upright(0.0 - 0.5, floor_y + 1.4, 0.0 - 1.5, 0.0)),
+    ]
+    let floor = surface("f", "floor", .None, 4.0, 3.0, upright(0.0, floor_y, 0.0, 0.0))
+    floor.corners = [
+        [0.0 - 2.0, 0.0, 0.0 - 1.5], [2.0, 0.0, 0.0 - 1.5], [2.0, 0.0, 1.5], [0.0 - 2.0, 0.0, 1.5],
+    ]
+    surfaces.push(move floor)
+    qscan.Room {
+        version: 1,
+        surfaces,
+        objects: [
+            qscan.Thing {
+                id: "t", category: "table", size: [1.2, 0.75, 0.6], transform: upright(0.0 - 1.0, floor_y + 0.375, 0.5, 3.0),
+                confidence: "high", attributes: ["dining"], name: .None,
+            },
+            qscan.Thing {
+                id: "c", category: "chair", size: [0.5, 0.9, 0.5], transform: upright(0.0 - 1.0, floor_y + 0.45, 0.0 - 0.2, 45.0),
+                confidence: "medium", attributes: ["unidentified"], name: .None,
+            },
+        ],
+        sections: [qscan.Section { label: "bedroom", center: [0.0, 0.0, 0.0] }],
+    }
+}

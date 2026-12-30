@@ -1,0 +1,15 @@
+#!/bin/sh
+# Builds blood/phone.blood into the library the app links. Xcode runs this before compiling.
+set -e
+cd "$(dirname "$0")/.."
+case "$PLATFORM_NAME" in
+    iphoneos) target=ios-arm64 ;;
+    iphonesimulator) target=ios-sim-arm64 ;;
+    *) echo "error: no Blood target for $PLATFORM_NAME" >&2; exit 1 ;;
+esac
+out="$PWD/build/core"
+mkdir -p "$out/$PLATFORM_NAME"
+# Xcode's own settings would otherwise leak into the compiler Blood calls.
+cd blood
+env -i HOME="$HOME" PATH="$HOME/.blood/bin:/opt/homebrew/bin:/usr/bin:/bin" \
+    blood build qscan.phone --emit staticlib --target $target --emit-header "$out/qscan.h" -o "$out/$PLATFORM_NAME/libqscan.a"

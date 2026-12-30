@@ -1,0 +1,449 @@
+/// qscan: receive room scans from the phone, then measure, tidy and export them.
+namespace qscan
+
+const HELP: str = """
+qscan: room scans from your iPhone, ready for CAD
+
+From the phone
+  pair [--reset]              connect a phone, once (--reset disconnects all phones)
+  receive [folder]            wait for Send on the phone and put the scan in folder
+                              (by default a new one here, named after the scan)
+                              --timeout SEC gives up sooner than 10 minutes
+
+Look and measure              <scan> is a scan's folder
+  show <scan>                 walls, openings and objects, with sizes
+  photos <scan> [--of ID]     photos with camera positions; --of keeps those that show an object
+  measure <scan> <photo> X,Y [X,Y]
+                              the place behind a pixel, or the distance between two
+
+Edit                          plan.json is the model; every change can be undone
+  clean <scan>                square the walls, close the corners, level the heights
+  plan <scan>                 print plan.json
+  apply <scan> <file|->       replace the plan with an edited one, after checking it
+  undo <scan>                 take back the last change
+  reset <scan>                rebuild the plan from the original scan
+
+Export
+  export <scan> <file>        by extension: .step .dxf .svg .png .obj .stl .json
+  mesh <scan> <file> [--raw]  the LiDAR mesh, tidied: .stl .ply (--raw keeps every triangle)
+
+  guide                       how to work with scans, written for coding agents
+Add --json to receive, show, photos and measure for machine-readable output.
+Nothing runs in the background: the phone can only reach this computer during pair and receive.
+Plans are in metres with Z up. STEP, DXF and STL are written in millimetres.
+"""
+
+const GUIDE: str = """
+# Working with qScan scans
+
+Getting one: run `qscan receive kitchen` in the project folder and tell the user to open qScan on their
+iPhone, open the scan and tap Send. The command returns when the scan is in ./kitchen. Order doesn't
+matter: if they already tapped Send, the phone is waiting for you, as long as qScan is open. The scan
+goes straight to that folder and no copy stays anywhere else, so don't look for one or make one.
+If it says no phone is paired, run `qscan pair`: it prints a QR code and the same code as a link. The user
+can't see your terminal, so put the link in your reply, to open on the iPhone or paste in the app.
+Both commands wait for the user, so give them a long timeout or run them in the background. `receive` says on
+standard error when the phone connects, then every few seconds how much has arrived, how fast, and how long is left.
+
+1. `qscan show kitchen` for the summary, then `qscan export kitchen /tmp/plan.png` and look at it.
+2. `qscan photos kitchen --of desk-1` lists photos of an object. The phone names things from its photos.
+   It is mostly right, but look before relying on a name.
+3. `qscan clean kitchen` squares walls and closes corners. Compare the picture before and after.
+4. To change anything else, edit the model:
+     qscan plan kitchen > /tmp/plan.json      edit it, then
+     qscan apply kitchen /tmp/plan.json       problems are listed and nothing is saved until fixed
+   `qscan undo kitchen` takes back any change.
+5. `qscan export kitchen room.step` for CAD (one named solid per wall and object, doors and windows cut
+   out), or room.dxf for a layered floor plan.
+
+plan.json, in metres, Z up, floor at z = 0:
+- walls: `start` and `end` are the inner face [x, y], with the room on the left walking start to end.
+  `thickness` grows outward and is a guess (0.115): a scan can't see it. Ask, or measure at a doorway.
+- openings: `offset` is from the wall's start to the opening's centre; `sill` is its height off the floor.
+- objects: `position` is the centre of the base [x, y, z], `size` is [width, depth, height], `rotation`
+  is degrees anticlockwise. Set `label` to say what it really is; add objects the phone missed.
+- floor: the outline, corner by corner. frame: how the scan maps to the plan. Leave frame alone.
+
+Measuring: `qscan measure kitchen photos/012.jpg 410,900 655,905` gives the distance between two pixels,
+using the LiDAR mesh behind the photo. Pixels count from the top-left of the full-size image. Expect
+1 to 3 cm of error; glass, mirrors and shiny black surfaces are unreliable.
+
+Never edit files other than plan.json in a scan folder. room.json, mesh.ply and photos are the original.
+"""
+
+/// The same as in package.blood and in the release's tag.
+const VERSION: str = "0.1.0"
+
+bundle App = {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio,
+}
+
+struct Args { words: Vec<str>, json: bool, raw: bool, reset: bool, of: str, timeout: u64 }
+
+fn read_args(all: Vec<str>) -> Args fails { Oops } {
+    let a = Args { words: [], json: false, raw: false, reset: false, of: "", timeout: 600 }
+    let i: u64 = 0
+    while i < all.len() {
+        let w = all[i].clone()
+        if w == "--json" { a.json = true }
+        else if w == "--raw" { a.raw = true }
+        else if w == "--reset" { a.reset = true }
+        else if w == "--of" || w == "--timeout" {
+            i += 1
+            if i >= all.len() { fail Oops { why: "$w needs a value" } }
+            if w == "--of" { a.of = all[i].clone() } else {
+                a.timeout = std.num.parse_u64(all[i]) ?? 0
+                if a.timeout == 0 { fail Oops { why: "--timeout needs a number of seconds" } }
+            }
+        }
+        else if w == "--help" || w == "-h" { a.words = ["help"]; return a }
+        else if w == "--version" { a.words = ["version"]; return a }
+        else if w.starts_with("--") { fail Oops { why: "unknown option $w. See `qscan help`" } }
+        else { a.words.push(move w) }
+        i += 1
+    }
+    a
+}
+
+pub fn main() -> u8 needs { App } {
+    let words = std.os.args()
+    try {
+        run(read_args(words)?)?
+        0
+    } catch {
+        Oops { why } => { std.sys.Stdio.eprintln("qscan: $why"); 1 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("qscan: $path: $kind"); 1 },
+    }
+}
+
+fn arg(a: Args, i: u64, usage: str) -> str fails { Oops } {
+    if i >= a.words.len() { fail Oops { why: "usage: qscan $usage" } }
+    a.words[i].clone()
+}
+
+fn run(a: Args) needs { App } fails { Oops, std.sys.IoError } {
+    let verb = if a.words.is_empty() { "help" } else { a.words[0].clone() }
+    if verb == "help" { return print(HELP)? }
+    if verb == "version" { return print("qscan $VERSION\n")? }
+    if verb == "guide" { return print(GUIDE)? }
+    if verb == "pair" { return pair(a)? }
+    if verb == "receive" { return bring(a)? }
+
+    let uses = [
+        ("show", "show <scan>"), ("photos", "photos <scan> [--of ID]"),
+        ("measure", "measure <scan> <photo> X,Y [X,Y]"), ("clean", "clean <scan>"), ("plan", "plan <scan>"),
+        ("apply", "apply <scan> <file|->"), ("undo", "undo <scan>"), ("reset", "reset <scan>"),
+        ("export", "export <scan> <file>"), ("mesh", "mesh <scan> <file> [--raw]"),
+    ]
+    let usage = ""
+    for u in uses { if u.0 == verb { usage = u.1.clone() } }
+    if usage.is_empty() { fail Oops { why: "unknown command $verb. See `qscan help`" } }
+    let given = arg(a, 1, usage)?
+    let dir = if given.len() > 1 && (given.ends_with("/") || given.ends_with("\\")) { given[0..given.len() - 1].clone() } else { given }
+    let m = read_scan(dir)?
+
+    if verb == "show" { return show(m, dir, a.json)? }
+    if verb == "photos" { return photos(dir, a)? }
+    if verb == "measure" { return measure(dir, a, usage)? }
+    if verb == "plan" { return print(plan_text(load_plan(dir)?))? }
+    if verb == "export" { return export(m, dir, arg(a, 2, usage)?)? }
+    if verb == "mesh" { return mesh(dir, arg(a, 2, usage)?, a.raw)? }
+    if verb == "clean" {
+        let p = load_plan(dir)?
+        let notes = p.clean()
+        if notes.is_empty() { return print("Already clean.\n")? }
+        save_plan(dir, p)?
+        return print("${std.text.join(notes, "\n")}\n`qscan undo $dir` takes this back.\n")?
+    }
+    if verb == "apply" {
+        let from = arg(a, 2, usage)?
+        let text = if from == "-" { read_stdin()? } else { read_text(from)? }
+        save_plan(dir, parse_plan(text, from)?)?
+        return print("Saved.\n")?
+    }
+    if verb == "undo" {
+        undo_plan(dir)?
+        return print("Took back the last change.\n")?
+    }
+    save_plan(dir, Plan.from_room(read_room(dir)?))?
+    print("Rebuilt the plan from the scan. `qscan undo $dir` brings your edits back.\n")?
+}
+
+fn print(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(s)? }
+
+fn read_stdin() -> str needs { std.sys.Stdio } fails { Oops, std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut b)? > 0 {}
+    try { b.to_str()? } catch { _ => fail Oops { why: "standard input is not text" } }
+}
+
+// ---------------------------------------------------------------- connecting
+
+pub fn percent(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.'
+        if plain { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_str(hex([b]))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn pair(a: Args) needs { App } fails { Oops, std.sys.IoError } {
+    let h = make_home()?
+    let _ = config(h, a.reset)?
+    listen(.Phone, a.timeout)?
+    print("Paired. `qscan receive` gets a scan whenever you want one.\n")?
+}
+
+/// Offers the pairing code every way that might suit: drawn in the terminal, as a link to tap, and
+/// on the clipboard to paste in the app.
+pub fn show_code(home: str, address: str, token: str, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Oops, std.sys.IoError } {
+    let text = "$home/pair.txt"
+    // A file and not an argument, because the code is a secret and arguments are visible to others.
+    // The key goes last, so a link that was cut short is never taken for a whole one.
+    let link = "qscan://pair?t=$address&n=${percent(name)}&k=$token"
+    std.sys.Fs.write(text, std.bytes.of_str(link))?
+    defer { let _ = try std.sys.Fs.remove(text) }
+    // Plain characters when it isn't a terminal, so that an agent can pass the code on.
+    let code = qr.encode(link)
+    if code is .Some(c) { print(c.art(std.sys.Stdio.is_tty(1) && !(std.os.target() is .Windows)))? }
+    let windows = std.os.target() is .Windows
+    let copy = std.sys.command(if windows { "powershell" } else { "/bin/sh" })
+    let args: Vec<str> = if windows {
+        ["-NoProfile", "-Command", "Get-Content -Raw -LiteralPath '${text.replace("'", "''")}' | Set-Clipboard"]
+    } else {
+        ["-c", "for c in pbcopy wl-copy 'xclip -selection clipboard'; do command -v $${c%% *} >/dev/null && exec $$c < \"$$1\" >/dev/null 2>&1; done; exit 1", "qscan", text.clone()]
+    }
+    for a in args { std.sys.arg(mut copy, a) }
+    let ran = try std.sys.Process.run_status(copy)
+    let copied = if ran is .Ok(r) { r.status == .Code(0) } else { false }
+    let how = if code is .Some(_) { "Point the iPhone's camera at it, or open" } else { "Open" }
+    print("$how this link on the iPhone:\n\n$link\n\n")?
+    if copied { print("The link is copied too: in qScan, tap the laptop and paste it.\n")? }
+    print("Waiting...\n")?
+}
+
+// ---------------------------------------------------------------- receiving
+
+@derive(std.Json)
+struct Received { scan: Manifest, folder: str }
+
+/// Gets one scan into the folder asked for.
+fn bring(a: Args) needs { App } fails { Oops, std.sys.IoError } {
+    let h = make_home()?
+    if !std.sys.Fs.exists("$h/config.json")? { fail Oops { why: "no phone is paired. Run `qscan pair` first" } }
+    let to = if a.words.len() > 1 { a.words[1].clone() } else { "" }
+    // Checked before the wait, so nobody sends a scan that then has nowhere to go.
+    if !to.is_empty() && std.sys.Fs.exists(to)? { fail Oops { why: "$to already exists. Name a new folder" } }
+    if scans()?.is_empty() { listen(.Scan, a.timeout)? }
+    let here = scans()?
+    if here.is_empty() { fail Oops { why: "the scan arrived damaged. Send it again" } }
+    let m = here[0].clone()
+    if to.is_empty() {
+        let base = slug(m.name)
+        to = base.clone()
+        let n: u64 = 2
+        while std.sys.Fs.exists(to)? { to = "$base-$n"; n += 1 }
+    }
+    let up = std.path.parent(to) ?? ""
+    if !up.is_empty() { std.sys.Fs.make_dir_all(up)? }
+    move_out(m, to)?
+    print(if a.json { "${std.json.encode(Received { scan: m.clone(), folder: to.clone() })}\n" } else { "${m.name} is in $to\n" })?
+}
+
+// ---------------------------------------------------------------- looking
+
+@derive(std.Json)
+struct Shown { scan: Manifest, folder: str, floor_area: f64, plan: Plan }
+
+fn show(m: Manifest, dir: str, json: bool) needs { App } fails { Oops, std.sys.IoError } {
+    let p = load_plan(dir)?
+    let area = if p.floor.len() >= 3 { poly_area(p.outline()).abs() } else { 0.0 }
+    if json {
+        return print("${std.json.encode(Shown { scan: m.clone(), folder: dir.clone(), floor_area: mm(area), plan: move p })}\n")?
+    }
+    print("${m.name}\n${m.created}, ${count(m.photos, "photo")}, ${count(m.triangles, "mesh triangle")}\nFloor ${fixed(area, 2)} m2\n\nWalls (length x height)\n")?
+    for w in p.walls {
+        print("  ${w.id}  ${fixed(w.length(), 3)} x ${fixed(w.height, 3)} m\n")?
+        for o in w.openings {
+            let sill = if o.sill > 0.0 { ", sill ${fixed(o.sill, 3)}" } else { "" }
+            print("    ${o.id}  ${fixed(o.width, 3)} x ${fixed(o.height, 3)} m, centred ${fixed(o.offset, 3)} from the start$sill\n")?
+        }
+    }
+    if !p.objects.is_empty() { print("\nObjects (width x depth x height)\n")? }
+    for o in p.objects {
+        print("  ${o.id}  ${o.label}  ${fixed(o.size[0], 2)} x ${fixed(o.size[1], 2)} x ${fixed(o.size[2], 2)} m at ${fixed(o.position[0], 2)}, ${fixed(o.position[1], 2)}\n")?
+    }
+}
+
+// ---------------------------------------------------------------- photos and measuring
+
+fn read_photos(dir: str) -> Vec<Photo> needs { std.sys.Fs } fails { Oops } {
+    let all = try { std.json.decode<Vec<Photo>>(read_text("$dir/photos.json")?)? } catch {
+        std.json.Bad { .. } => fail Oops { why: "$dir/photos.json is damaged" },
+        Oops { why } => fail Oops { why },
+    }
+    for p in all { if p.transform.len() != 16 || p.fx == 0.0 || p.fy == 0.0 { fail Oops { why: "${p.file} has no camera position" } } }
+    all
+}
+
+@derive(std.Json)
+struct Shot { file: str, position: Vec<f64>, heading: f64, width: u64, height: u64, at: Option<Pixel> }
+
+fn photos(dir: str, a: Args) needs { App } fails { Oops, std.sys.IoError } {
+    let p = load_plan(dir)?
+    let target: Option<P3> = .None
+    if !a.of.is_empty() {
+        for o in p.objects {
+            if o.id == a.of { target = .Some(P3 { x: o.position[0], y: o.position[1], z: o.position[2] + o.size[2] / 2.0 }) }
+        }
+        for w in p.walls {
+            for o in w.openings {
+                if o.id == a.of {
+                    let c = w.a().add(w.dir().scale(o.offset))
+                    target = .Some(P3 { x: c.x, y: c.y, z: o.sill + o.height / 2.0 })
+                }
+            }
+        }
+        if target.is_none() { fail Oops { why: "nothing called ${a.of}. `qscan show` lists the ids" } }
+    }
+    let out: Vec<Shot> = []
+    for s in read_photos(dir)? {
+        let at: Option<Pixel> = .None
+        if target is .Some(t) {
+            at = s.project(p.frame.to_scan(t))
+            if at.is_none() { continue }
+        }
+        let c = p.frame.to_plan(origin4(s.transform))
+        let look = p.frame.turn(P3 { x: 0.0 - s.transform[8], y: 0.0 - s.transform[9], z: 0.0 - s.transform[10] })
+        out.push(Shot {
+            file: "$dir/${s.file}", position: [mm(c.x), mm(c.y), mm(c.z)],
+            heading: degrees(look.y.atan2(look.x)).round(), width: s.width, height: s.height, at,
+        })
+    }
+    if a.json { return print("${std.json.encode(out)}\n")? }
+    if out.is_empty() { return print("No photo shows it.\n")? }
+    for s in out {
+        let where_ = if s.at is .Some(px) { "  at pixel ${fixed(px.x, 0)},${fixed(px.y, 0)}, ${fixed(px.distance, 2)} m away" } else { "" }
+        print("${s.file}  from ${fixed(s.position[0], 2)}, ${fixed(s.position[1], 2)}$where_\n")?
+    }
+    if target.is_some() { print("Walls and furniture may still block the view.\n")? }
+}
+
+@derive(std.Json)
+struct Measured { points: Vec<Vec<f64>>, distance: Option<f64> }
+
+fn pixel(s: str) -> P2 fails { Oops } {
+    let xy = s.split(",")
+    if xy.len() != 2 { fail Oops { why: "\"$s\" is not a pixel; write it as X,Y" } }
+    try { P2 { x: std.num.parse_f64(xy[0])?, y: std.num.parse_f64(xy[1])? } } catch { _ => fail Oops { why: "\"$s\" is not a pixel; write it as X,Y" } }
+}
+
+fn read_mesh(dir: str) -> Mesh needs { std.sys.Fs } fails { Oops, std.sys.IoError } {
+    let path = "$dir/mesh.ply"
+    if !std.sys.Fs.exists(path)? { fail Oops { why: "this scan has no LiDAR mesh" } }
+    try { Mesh.from_ply(std.sys.Fs.read(path)?)? } catch {
+        BadMesh { why } => fail Oops { why: "$path: $why" },
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind },
+    }
+}
+
+fn measure(dir: str, a: Args, usage: str) needs { App } fails { Oops, std.sys.IoError } {
+    let want = arg(a, 2, usage)?
+    let _ = arg(a, 3, usage)?
+    let shot: Option<Photo> = .None
+    for s in read_photos(dir)? { if want == s.file || want.ends_with("/${s.file}") || s.file.ends_with("/$want") { shot = .Some(s.clone()) } }
+    let .Some(photo) = shot else { fail Oops { why: "no photo called $want. `qscan photos` lists them" } }
+    let p = load_plan(dir)?
+    let m = read_mesh(dir)?
+    let eye = origin4(photo.transform)
+    let points: Vec<P3> = []
+    for i in 3..a.words.len() {
+        let px = pixel(a.words[i])?
+        if px.x < 0.0 || px.y < 0.0 || px.x > photo.width.to_f64() || px.y > photo.height.to_f64() {
+            fail Oops { why: "${a.words[i]} is outside the photo (${photo.width} x ${photo.height})" }
+        }
+        let ray = photo.ray(px.x, px.y)
+        let .Some(d) = m.cast(eye, ray) else { fail Oops { why: "the scanner saw no surface behind ${a.words[i]}" } }
+        points.push(p.frame.to_plan(eye.add(ray.scale(d))))
+    }
+    let gap: Option<f64> = if points.len() == 2 { .Some(mm(points[0].sub(points[1]).len())) } else { .None }
+    if a.json {
+        let out: Vec<Vec<f64>> = []
+        for q in points { out.push([mm(q.x), mm(q.y), mm(q.z)]) }
+        return print("${std.json.encode(Measured { points: move out, distance: gap })}\n")?
+    }
+    for q in points { print("x ${fixed(q.x, 3)}  y ${fixed(q.y, 3)}  z ${fixed(q.z, 3)} m\n")? }
+    if gap is .Some(d) { print("${fixed(d, 3)} m apart\n")? }
+}
+
+// ---------------------------------------------------------------- export
+
+fn save(path: str, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, data)?
+    print("$path\n")?
+}
+
+fn export(m: Manifest, dir: str, to: str) needs { App } fails { Oops, std.sys.IoError } {
+    let p = load_plan(dir)?
+    if to.ends_with(".json") { return save(to, plan_text(p))? }
+    if to.ends_with(".step") || to.ends_with(".stp") {
+        let stamp = std.time.format_rfc3339(std.sys.Clock.wall())[0..19].clone()
+        return save(to, step.write(m.name, p.solids(), stamp))?
+    }
+    if to.ends_with(".dxf") { return save(to, draw.dxf(p))? }
+    if to.ends_with(".obj") { return save(to, obj(p.solids()))? }
+    if to.ends_with(".stl") { return save(to, Mesh.from_solids(p.solids()).stl())? }
+    if to.ends_with(".svg") { return save(to, draw.svg(p, m.name))? }
+    if to.ends_with(".png") {
+        let svg = "$to.tmp.svg"
+        std.sys.Fs.write_atomic(svg, draw.svg(p, m.name))?
+        let fine = false
+        // macOS comes with the first and qscan's archive with the second.
+        let tools: Vec<Vec<str>> = [
+            ["sips", "-s", "format", "png", svg.clone(), "--out", to.clone()], ["resvg", svg.clone(), to.clone()],
+            ["rsvg-convert", svg.clone(), "-o", to.clone()], ["magick", svg.clone(), to.clone()],
+        ]
+        for tool in tools {
+            let c = std.sys.command(tool[0])
+            for a in tool[1..] { std.sys.arg(mut c, a) }
+            let done = try std.sys.Process.run_status(c)
+            if done is .Ok(r) {
+                fine = r.status == .Code(0)
+                if fine && r.stderr.contains("No match for") {
+                    std.sys.Stdio.eprintln("The picture has no labels, because this computer has no fonts. Install one (fonts-dejavu-core on Debian and Ubuntu)")
+                }
+            }
+            if fine { break }
+        }
+        std.sys.Fs.remove(svg)?
+        if !fine { fail Oops { why: "nothing here can make a PNG. resvg comes with qscan, in the same archive: put both in a folder on your PATH, or export .svg" } }
+        return print("$to\n")?
+    }
+    fail Oops { why: "$to: use .step, .dxf, .svg, .png, .obj, .stl or .json" }
+}
+
+fn mesh(dir: str, to: str, raw: bool) needs { App } fails { Oops, std.sys.IoError } {
+    if !to.ends_with(".stl") && !to.ends_with(".ply") { fail Oops { why: "$to: use .stl or .ply" } }
+    let p = load_plan(dir)?
+    let m = read_mesh(dir)?.placed(p.frame)
+    if !raw {
+        let before = m.tris.len()
+        let lo = P3 { x: 1000000.0, y: 1000000.0, z: 0.0 - 0.5 }
+        let hi = P3 { x: 0.0 - 1000000.0, y: 0.0 - 1000000.0, z: 0.0 }
+        for c in p.outline() {
+            lo = P3 { x: lo.x.min(c.x - 0.5), y: lo.y.min(c.y - 0.5), z: lo.z }
+            hi = P3 { x: hi.x.max(c.x + 0.5), y: hi.y.max(c.y + 0.5), z: hi.z }
+        }
+        for w in p.walls { hi = P3 { z: hi.z.max(w.height + 0.5), ..hi } }
+        if p.floor.len() >= 3 && !p.walls.is_empty() {
+            m = m.clean(lo, hi, 200)
+            std.sys.Stdio.eprintln("kept ${m.tris.len()} of $before triangles")
+        }
+    }
+    save(to, if to.ends_with(".stl") { m.stl() } else { m.ply() })?
+}

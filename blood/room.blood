@@ -1,0 +1,65 @@
+/// The phone's `room.json`: detected surfaces and objects, exactly as captured, in ARKit world
+/// space (metres, Y up). Transforms are 16 numbers, column-major.
+namespace qscan
+
+@derive(std.Json, Copy)
+pub struct Curve { cx: f64, cy: f64, radius: f64, start: f64, end: f64 }
+
+@derive(std.Json)
+pub struct Surface {
+    id: str,
+    kind: str,
+    parent: Option<str>,
+    size: Vec<f64>,
+    transform: Vec<f64>,
+    corners: Vec<Vec<f64>>,
+    confidence: str,
+    curve: Option<Curve>,
+}
+
+@derive(std.Json)
+pub struct Thing {
+    id: str,
+    category: str,
+    size: Vec<f64>,
+    transform: Vec<f64>,
+    confidence: str,
+    attributes: Vec<str>,
+    /// What it turned out to be, from the photos: see naming.blood.
+    name: Option<str>,
+}
+
+@derive(std.Json)
+pub struct Section { label: str, center: Vec<f64> }
+
+@derive(std.Json)
+pub struct Room {
+    version: u64,
+    surfaces: Vec<Surface>,
+    objects: Vec<Thing>,
+    sections: Vec<Section>,
+}
+
+/// `m * p` for a column-major 4x4.
+pub fn apply4(m: Vec<f64>, p: P3) -> P3 {
+    P3 {
+        x: m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
+        y: m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
+        z: m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14],
+    }
+}
+
+pub fn origin4(m: Vec<f64>) -> P3 { P3 { x: m[12], y: m[13], z: m[14] } }
+
+/// Rejects a room whose arrays are too short to index, so nothing downstream has to check.
+pub fn Room.problem(r: Room) -> Option<str> {
+    for s in r.surfaces {
+        if s.size.len() != 3 || s.transform.len() != 16 { return .Some("surface ${s.id} is malformed") }
+        for c in s.corners { if c.len() != 3 { return .Some("surface ${s.id} has a bad corner") } }
+    }
+    for o in r.objects {
+        if o.size.len() != 3 || o.transform.len() != 16 { return .Some("object ${o.id} is malformed") }
+    }
+    for s in r.sections { if s.center.len() != 3 { return .Some("section ${s.label} is malformed") } }
+    .None
+}

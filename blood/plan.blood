@@ -1,0 +1,335 @@
+/// `plan.json`: the editable model of a space. Metres, Z up, floor at z = 0, walls along X/Y,
+/// the room's corner near the origin. Everything the CLI draws or exports comes from this file.
+namespace qscan
+
+/// How ARKit world space maps to plan space: turn, shift, drop to the floor.
+@derive(std.Json, Copy)
+pub struct Frame { angle_deg: f64, dx: f64, dy: f64, floor: f64 }
+
+pub fn Frame.to_plan(f: Frame, p: P3) -> P3 {
+    let q = P2 { x: p.x, y: 0.0 - p.z }.rotate(radians(f.angle_deg))
+    P3 { x: q.x + f.dx, y: q.y + f.dy, z: p.y - f.floor }
+}
+
+/// A direction (no shift) from ARKit space to plan space.
+pub fn Frame.turn(f: Frame, d: P3) -> P3 {
+    let q = P2 { x: d.x, y: 0.0 - d.z }.rotate(radians(f.angle_deg))
+    P3 { x: q.x, y: q.y, z: d.y }
+}
+
+pub fn P3.flat(p: P3) -> P2 { P2 { x: p.x, y: p.y } }
+
+/// A door, window or opening. `offset` runs from the wall's start to the opening's centre.
+@derive(std.Json)
+pub struct Opening { id: str, kind: str, offset: f64, width: f64, height: f64, sill: f64 }
+
+/// `start` to `end` is the wall's inner face with the room on its left; thickness grows outward.
+@derive(std.Json)
+pub struct Wall {
+    id: str,
+    start: Vec<f64>,
+    end: Vec<f64>,
+    height: f64,
+    thickness: f64,
+    openings: Vec<Opening>,
+}
+
+/// `position` is the centre of the base, `size` is width, depth, height, `rotation` in degrees.
+@derive(std.Json)
+pub struct Item {
+    id: str,
+    category: str,
+    label: str,
+    position: Vec<f64>,
+    size: Vec<f64>,
+    rotation: f64,
+}
+
+@derive(std.Json)
+pub struct Area { label: str, position: Vec<f64> }
+
+@derive(std.Json)
+pub struct Plan {
+    version: u64,
+    units: str,
+    walls: Vec<Wall>,
+    floor: Vec<Vec<f64>>,
+    objects: Vec<Item>,
+    areas: Vec<Area>,
+    frame: Frame,
+}
+
+pub fn pt(v: Vec<f64>) -> P2 { P2 { x: v[0], y: v[1] } }
+pub fn vec2(p: P2) -> Vec<f64> { [mm(p.x), mm(p.y)] }
+
+pub fn Wall.a(w: Wall) -> P2 { pt(w.start) }
+pub fn Wall.b(w: Wall) -> P2 { pt(w.end) }
+pub fn Wall.length(w: Wall) -> f64 { w.a().dist(w.b()) }
+pub fn Wall.dir(w: Wall) -> P2 { w.b().sub(w.a()).unit() }
+pub fn Plan.outline(p: Plan) -> Vec<P2> {
+    let out: Vec<P2> = []
+    for c in p.floor { out.push(pt(c)) }
+    out
+}
+
+/// The scanner sees only a wall's face; this is what a wall is given until someone measures it.
+pub const DEFAULT_THICKNESS: f64 = 0.115
+
+struct Flat { id: str, a: P2, b: P2, base: f64, height: f64 }
+
+/// Builds the plan from what the phone detected, without tidying it.
+pub fn Plan.from_room(r: Room) -> Plan {
+    let floor_y = floor_level(r)
+    let level = Frame { angle_deg: 0.0, dx: 0.0, dy: 0.0, floor: floor_y }
+    let turned = Frame { angle_deg: main_angle(r, level), ..level }
+
+    // Shift the room so its lowest corner sits at the origin.
+    let low = P2 { x: 1000000.0, y: 1000000.0 }
+    let outline = floor_outline(r, turned)
+    for p in outline { low = P2 { x: low.x.min(p.x), y: low.y.min(p.y) } }
+    if outline.is_empty() { low = P2 { x: 0.0, y: 0.0 } }
+    let frame = Frame { dx: 0.0 - low.x, dy: 0.0 - low.y, ..turned }
+    outline = floor_outline(r, frame)
+
+    let flats: Vec<Flat> = []
+    for s in r.surfaces {
+        if s.kind == "wall" { push_wall(mut flats, s, frame) }
+    }
+    let walls: Vec<Wall> = []
+    for f in flats {
+        let n = walls.len() + 1
+        let inward = room_side(outline, f.a, f.b)
+        let from = if inward { f.a } else { f.b }
+        let to = if inward { f.b } else { f.a }
+        walls.push(Wall {
+            id: "wall-$n",
+            start: vec2(from),
+            end: vec2(to),
+            height: mm(f.height + if f.base.abs() < 0.15 { f.base } else { 0.0 }),
+            thickness: DEFAULT_THICKNESS,
+            openings: [],
+        })
+    }
+    attach_openings(mut walls, flats, r, frame)
+
+    let floor: Vec<Vec<f64>> = []
+    for p in outline { floor.push(vec2(p)) }
+    let areas: Vec<Area> = []
+    for s in r.sections {
+        let c = frame.to_plan(P3 { x: s.center[0], y: s.center[1], z: s.center[2] })
+        areas.push(Area { label: s.label.clone(), position: vec2(c.flat()) })
+    }
+    Plan { version: 1, units: "m", walls, floor, objects: items_of(r, frame), areas, frame }
+}
+
+fn floor_level(r: Room) -> f64 {
+    let low: f64 = 1000000.0
+    for s in r.surfaces {
+        if s.kind == "floor" { return s.transform[13] }
+        if s.kind == "wall" { low = low.min(s.transform[13] - s.size[1] / 2.0) }
+    }
+    if low > 999999.0 { 0.0 } else { low }
+}
+
+/// The turn that lines most of the wall length up with X and Y.
+fn main_angle(r: Room, f: Frame) -> f64 {
+    let sum = P2 { x: 0.0, y: 0.0 }
+    for s in r.surfaces {
+        if s.kind == "wall" {
+            let d = f.turn(P3 { x: s.transform[0], y: s.transform[1], z: s.transform[2] })
+            let four = d.y.atan2(d.x) * 4.0
+            sum = sum.add(P2 { x: four.cos(), y: four.sin() }.scale(s.size[0]))
+        }
+    }
+    if sum.len() < 0.000001 { return 0.0 }
+    0.0 - degrees(sum.y.atan2(sum.x) / 4.0)
+}
+
+fn floor_outline(r: Room, f: Frame) -> Vec<P2> {
+    let out: Vec<P2> = []
+    for s in r.surfaces {
+        if s.kind == "floor" && s.corners.len() >= 3 && out.is_empty() {
+            for c in s.corners {
+                out.push(f.to_plan(apply4(s.transform, P3 { x: c[0], y: c[1], z: c[2] })).flat())
+            }
+        }
+    }
+    if out.is_empty() {
+        let ends: Vec<P2> = []
+        for s in r.surfaces {
+            if s.kind == "wall" {
+                let half = s.size[0] / 2.0
+                ends.push(f.to_plan(apply4(s.transform, P3 { x: 0.0 - half, y: 0.0, z: 0.0 })).flat())
+                ends.push(f.to_plan(apply4(s.transform, P3 { x: half, y: 0.0, z: 0.0 })).flat())
+            }
+        }
+        out = convex_hull(ends)
+    }
+    if poly_area(out) < 0.0 { out.reverse() }
+    out
+}
+
+/// One flat wall, or a run of short ones when the phone reports a curve.
+fn push_wall(mut flats: Vec<Flat>, s: Surface, f: Frame) {
+    let half = s.size[0] / 2.0
+    let base = s.transform[13] - s.size[1] / 2.0 - f.floor
+    let locals: Vec<P2> = [P2 { x: 0.0 - half, y: 0.0 }, P2 { x: half, y: 0.0 }]
+    if s.curve is .Some(c) {
+        let arc: Vec<P2> = []
+        for i in 0..9u64 {
+            let t = c.start + (c.end - c.start) * i.to_f64() / 8.0
+            arc.push(P2 { x: c.cx + c.radius * t.cos(), y: c.cy + c.radius * t.sin() })
+        }
+        if fits(arc, s.size[0]) { locals = move arc }
+    }
+    for i in 1..locals.len() {
+        let p = locals[i - 1]
+        let q = locals[i]
+        flats.push(Flat {
+            id: s.id.clone(),
+            a: f.to_plan(apply4(s.transform, P3 { x: p.x, y: 0.0, z: p.y })).flat(),
+            b: f.to_plan(apply4(s.transform, P3 { x: q.x, y: 0.0, z: q.y })).flat(),
+            base,
+            height: s.size[1],
+        })
+    }
+}
+
+/// Whether an arc spans the wall it is meant to describe. If not, a straight wall is nearer the truth.
+fn fits(arc: Vec<P2>, width: f64) -> bool {
+    let along: f64 = 0.0
+    for i in 1..arc.len() { along += arc[i].sub(arc[i - 1]).len() }
+    let chord = arc[arc.len() - 1].sub(arc[0]).len()
+    let slack = 0.1 + width * 0.1
+    (along - width).abs() < slack || (chord - width).abs() < slack
+}
+
+/// Whether the room lies left of `a -> b`.
+fn room_side(outline: Vec<P2>, a: P2, b: P2) -> bool {
+    if outline.len() < 3 { return true }
+    let mid = a.add(b).scale(0.5)
+    let right = b.sub(a).unit().right()
+    for step in [0.1f64, 0.25, 0.5] {
+        let on_left = poly_contains(outline, mid.sub(right.scale(step)))
+        let on_right = poly_contains(outline, mid.add(right.scale(step)))
+        if on_left != on_right { return on_left }
+    }
+    true
+}
+
+fn attach_openings(mut walls: Vec<Wall>, flats: Vec<Flat>, r: Room, f: Frame) {
+    let doors: u64 = 0
+    let windows: u64 = 0
+    let gaps: u64 = 0
+    // Doors and windows first: RoomPlan often reports a plain opening around one of them.
+    for pass in 0..2u64 {
+        for s in r.surfaces {
+            let kind = s.kind.clone()
+            let wanted = if pass == 0 { kind == "door" || kind == "window" } else { kind == "opening" }
+            if !wanted || walls.is_empty() { continue }
+            let c = f.to_plan(origin4(s.transform))
+            let host = host_wall(walls, flats, s.parent, c.flat())
+            let along = c.flat().sub(walls[host].a()).dot(walls[host].dir())
+            let sill = c.z - s.size[1] / 2.0
+            if kind != "window" && sill < 0.15 { sill = 0.0 }
+            let open = Opening {
+                id: "",
+                kind: kind.clone(),
+                offset: mm(along),
+                width: mm(s.size[0]),
+                height: mm(s.size[1]),
+                sill: mm(sill.max(0.0)),
+            }
+            if clashes(walls[host], open) { continue }
+            let n = if kind == "door" { doors += 1; doors } else if kind == "window" { windows += 1; windows } else { gaps += 1; gaps }
+            open.id = "$kind-$n"
+            walls[host].openings.push(open)
+            walls[host].openings.sort_by({ (a: Opening, b: Opening) -> Ordering => cmp_f64(a.offset, b.offset) })
+        }
+    }
+}
+
+fn host_wall(walls: Vec<Wall>, flats: Vec<Flat>, parent: Option<str>, p: P2) -> u64 {
+    let best: u64 = 0
+    let best_d: f64 = 1000000.0
+    for i in 0..walls.len() {
+        let w = walls[i]
+        let along = p.sub(w.a()).dot(w.dir()).max(0.0).min(w.length())
+        let d = w.a().add(w.dir().scale(along)).dist(p)
+        // The phone's own answer wins; distance picks the segment when that wall was curved.
+        if parent is .Some(id) { if id == flats[i].id { d = d - 1000.0 } }
+        if d < best_d {
+            best = i
+            best_d = d
+        }
+    }
+    best
+}
+
+fn clashes(w: Wall, o: Opening) -> bool {
+    w.openings.any({ e => (e.offset - o.offset).abs() < (e.width + o.width) / 2.0 })
+}
+
+fn items_of(r: Room, f: Frame) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let counts: Map<str, u64> = Map.new()
+    for o in r.objects {
+        let label = if o.name is .Some(n) { n.clone() } else { o.described() }
+        let word = slug(label)
+        // Walls and openings have ids like these already.
+        if word == "wall" || word == "door" || word == "window" || word == "opening" { word = "$word-object" }
+        let n = (counts.lookup(word) ?? 0) + 1
+        counts.insert(word.clone(), n)
+        let c = f.to_plan(origin4(o.transform))
+        let d = f.turn(P3 { x: o.transform[0], y: o.transform[1], z: o.transform[2] })
+        out.push(Item {
+            id: "$word-$n",
+            category: o.category.clone(),
+            label,
+            position: [mm(c.x), mm(c.y), mm((c.z - o.size[1] / 2.0).max(0.0))],
+            size: [mm(o.size[0]), mm(o.size[2]), mm(o.size[1])],
+            rotation: mm(fold_deg(degrees(d.y.atan2(d.x)))),
+        })
+    }
+    out
+}
+
+/// Everything wrong with a hand-edited plan, in words an agent can act on.
+pub fn Plan.problems(p: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    let ids: Set<str> = Set.new()
+    for w in p.walls {
+        if !ids.insert(w.id.clone()) { out.push("id ${w.id} is used twice") }
+        if w.start.len() != 2 || w.end.len() != 2 {
+            out.push("${w.id}: start and end need two numbers, [x, y]")
+            continue
+        }
+        let len = w.length()
+        if !(len > 0.02) { out.push("${w.id}: start and end are the same point") }
+        if !(w.height > 0.02) { out.push("${w.id}: height must be positive") }
+        if !(w.thickness > 0.005) { out.push("${w.id}: thickness must be positive") }
+        for i in 0..w.openings.len() {
+            let o = w.openings[i]
+            if !ids.insert(o.id.clone()) { out.push("id ${o.id} is used twice") }
+            if !(o.width > 0.0 && o.height > 0.0) { out.push("${o.id}: width and height must be positive") }
+            if o.sill < 0.0 { out.push("${o.id}: sill is below the floor") }
+            if o.offset < 0.0 || o.offset > len { out.push("${o.id}: offset ${o.offset} is outside ${w.id} (0 to ${fixed(len, 3)})") }
+            for j in 0..i {
+                let q = w.openings[j]
+                if (q.offset - o.offset).abs() < (q.width + o.width) / 2.0 { out.push("${o.id} overlaps ${q.id} on ${w.id}") }
+            }
+        }
+    }
+    for c in p.floor { if c.len() != 2 { out.push("floor corners need two numbers, [x, y]") } }
+    for o in p.objects {
+        if !ids.insert(o.id.clone()) { out.push("id ${o.id} is used twice") }
+        if o.position.len() != 3 || o.size.len() != 3 {
+            out.push("${o.id}: position and size need three numbers")
+        } else if !(o.size[0] > 0.0 && o.size[1] > 0.0 && o.size[2] > 0.0) {
+            out.push("${o.id}: size must be positive")
+        }
+    }
+    for a in p.areas { if a.position.len() != 2 { out.push("area ${a.label}: position needs two numbers") } }
+    if p.units != "m" { out.push("units must be \"m\"") }
+    out
+}

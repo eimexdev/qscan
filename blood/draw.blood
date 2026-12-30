@@ -1,0 +1,240 @@
+/// The 2D floor plan, as DXF for CAD and SVG for people.
+namespace qscan.draw
+
+@derive(Copy)
+struct Bit { from: f64, to: f64 }
+
+/// The stretches of wall left between openings, as distances along it.
+fn solid_bits(w: qscan.Wall) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    let at: f64 = 0.0
+    // An edited plan may list them in any order.
+    let ordered = w.openings.clone()
+    ordered.sort_by({ (a: qscan.Opening, b: qscan.Opening) -> Ordering => qscan.cmp_f64(a.offset, b.offset) })
+    for o in ordered {
+        let from = (o.offset - o.width / 2.0).max(0.0)
+        if from - at > 0.001 { out.push(Bit { from: at, to: from }) }
+        at = (o.offset + o.width / 2.0).min(w.length())
+    }
+    if w.length() - at > 0.001 { out.push(Bit { from: at, to: w.length() }) }
+    out
+}
+
+fn along(w: qscan.Wall, u: f64, out: f64) -> qscan.P2 {
+    w.a().add(w.dir().scale(u)).add(w.dir().right().scale(out))
+}
+
+/// The outline of one stretch of wall `i`, mitred where it reaches a corner.
+fn bit_outline(p: qscan.Plan, i: u64, b: Bit) -> Vec<qscan.P2> {
+    let w = p.walls[i]
+    let first = if b.from == 0.0 { qscan.mitre(p.walls, i, false) } else { 0.0 }
+    let last = if b.to == w.length() { qscan.mitre(p.walls, i, true) } else { 0.0 }
+    [along(w, b.from, 0.0), along(w, b.to, 0.0), along(w, b.to + last, w.thickness), along(w, b.from + first, w.thickness)]
+}
+
+// ---------------------------------------------------------------- DXF (R12, millimetres)
+
+fn tag(mut o: std.bytes.Bytes, code: u64, value: str) { o.push_str("$code\n$value\n") }
+fn mm(x: f64) -> str { qscan.fixed(x * 1000.0, 3) }
+
+fn dxf_line(mut o: std.bytes.Bytes, layer: str, a: qscan.P2, b: qscan.P2) {
+    tag(mut o, 0, "LINE")
+    tag(mut o, 8, layer)
+    tag(mut o, 10, mm(a.x))
+    tag(mut o, 20, mm(a.y))
+    tag(mut o, 11, mm(b.x))
+    tag(mut o, 21, mm(b.y))
+}
+
+fn dxf_loop(mut o: std.bytes.Bytes, layer: str, ring: Vec<qscan.P2>) {
+    tag(mut o, 0, "POLYLINE")
+    tag(mut o, 8, layer)
+    tag(mut o, 66, "1")
+    tag(mut o, 70, "1")
+    tag(mut o, 10, "0.0")
+    tag(mut o, 20, "0.0")
+    for p in ring {
+        tag(mut o, 0, "VERTEX")
+        tag(mut o, 8, layer)
+        tag(mut o, 10, mm(p.x))
+        tag(mut o, 20, mm(p.y))
+    }
+    tag(mut o, 0, "SEQEND")
+    tag(mut o, 8, layer)
+}
+
+fn dxf_text(mut o: std.bytes.Bytes, layer: str, at: qscan.P2, height: f64, turn_deg: f64, text: str) {
+    tag(mut o, 0, "TEXT")
+    tag(mut o, 8, layer)
+    tag(mut o, 10, mm(at.x))
+    tag(mut o, 20, mm(at.y))
+    tag(mut o, 40, mm(height))
+    tag(mut o, 1, text.replace("\n", " "))
+    tag(mut o, 50, qscan.fixed(turn_deg, 2))
+    // Centred on the point, both ways.
+    tag(mut o, 72, "1")
+    tag(mut o, 11, mm(at.x))
+    tag(mut o, 21, mm(at.y))
+    tag(mut o, 73, "2")
+}
+
+/// Text along a wall that never reads upside down.
+fn readable(deg: f64) -> f64 {
+    let d = qscan.fold_deg(deg)
+    if d > 90.01 || d <= 0.0 - 89.99 { qscan.fold_deg(d + 180.0) } else { d }
+}
+
+pub fn dxf(p: qscan.Plan) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(65536)
+    tag(mut o, 0, "SECTION"); tag(mut o, 2, "HEADER")
+    tag(mut o, 9, "$$ACADVER"); tag(mut o, 1, "AC1009")
+    tag(mut o, 9, "$$MEASUREMENT"); tag(mut o, 70, "1")
+    tag(mut o, 9, "$$INSUNITS"); tag(mut o, 70, "4")
+    tag(mut o, 0, "ENDSEC")
+    tag(mut o, 0, "SECTION"); tag(mut o, 2, "TABLES")
+    tag(mut o, 0, "TABLE"); tag(mut o, 2, "LAYER"); tag(mut o, 70, "7")
+    for l in [("WALLS", "7"), ("DOORS", "3"), ("WINDOWS", "5"), ("OPENINGS", "8"), ("OBJECTS", "4"), ("LABELS", "2"), ("DIMENSIONS", "1")] {
+        tag(mut o, 0, "LAYER"); tag(mut o, 2, l.0); tag(mut o, 70, "0"); tag(mut o, 62, l.1); tag(mut o, 6, "CONTINUOUS")
+    }
+    tag(mut o, 0, "ENDTAB"); tag(mut o, 0, "ENDSEC")
+    tag(mut o, 0, "SECTION"); tag(mut o, 2, "ENTITIES")
+
+    for i in 0..p.walls.len() {
+        let w = p.walls[i]
+        for b in solid_bits(w) { dxf_loop(mut o, "WALLS", bit_outline(p, i, b)) }
+        for e in w.openings {
+            let l = e.offset - e.width / 2.0
+            let r = e.offset + e.width / 2.0
+            if e.kind == "window" {
+                for k in [0.0f64, 0.5, 1.0] { dxf_line(mut o, "WINDOWS", along(w, l, w.thickness * k), along(w, r, w.thickness * k)) }
+            } else if e.kind == "door" {
+                let hinge = along(w, l, 0.0)
+                let open = along(w, l, 0.0 - e.width)
+                dxf_line(mut o, "DOORS", hinge, open)
+                let d = w.dir()
+                let deg = qscan.degrees(d.y.atan2(d.x))
+                tag(mut o, 0, "ARC"); tag(mut o, 8, "DOORS")
+                tag(mut o, 10, mm(hinge.x)); tag(mut o, 20, mm(hinge.y)); tag(mut o, 40, mm(e.width))
+                tag(mut o, 50, qscan.fixed(deg, 3)); tag(mut o, 51, qscan.fixed(deg + 90.0, 3))
+            } else {
+                for k in [0.0f64, 1.0] { dxf_line(mut o, "OPENINGS", along(w, l, w.thickness * k), along(w, r, w.thickness * k)) }
+            }
+        }
+        let d = w.dir()
+        let turn = readable(qscan.degrees(d.y.atan2(d.x)))
+        dxf_text(mut o, "DIMENSIONS", along(w, w.length() / 2.0, w.thickness + 0.15), 0.1, turn, "${mm_whole(w.length())}")
+    }
+    for t in p.objects {
+        dxf_loop(mut o, "OBJECTS", t.footprint())
+        dxf_text(mut o, "LABELS", qscan.P2 { x: t.position[0], y: t.position[1] }, 0.08, 0.0, t.label)
+    }
+    for a in p.areas { dxf_text(mut o, "LABELS", qscan.pt(a.position), 0.14, 0.0, a.label) }
+    tag(mut o, 0, "ENDSEC"); tag(mut o, 0, "EOF")
+    o
+}
+
+fn mm_whole(x: f64) -> str { qscan.fixed(x * 1000.0, 0) }
+
+// ---------------------------------------------------------------- SVG
+
+fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+@derive(Copy)
+struct View { left: f64, top: f64, scale: f64 }
+
+fn sx(v: View, p: qscan.P2) -> str { qscan.fixed((p.x - v.left) * v.scale, 1) }
+fn sy(v: View, p: qscan.P2) -> str { qscan.fixed((v.top - p.y) * v.scale, 1) }
+
+fn path(v: View, ring: Vec<qscan.P2>) -> str {
+    let out = ""
+    for i in 0..ring.len() {
+        out.push(if i == 0 { "M" } else { "L" })
+        out.push("${sx(v, ring[i])} ${sy(v, ring[i])} ")
+    }
+    out.push("Z")
+    out
+}
+
+fn label(mut o: std.bytes.Bytes, v: View, at: qscan.P2, turn_deg: f64, size: f64, fill: str, text: str) {
+    let x = sx(v, at)
+    let y = sy(v, at)
+    let spin = qscan.fixed(0.0 - turn_deg, 1)
+    o.push_str("<text x=\"$x\" y=\"$y\" dy=\"0.35em\" transform=\"rotate($spin $x $y)\" text-anchor=\"middle\" font-size=\"${qscan.fixed(size, 1)}\" fill=\"$fill\">${escape(text)}</text>\n")
+}
+
+fn stroke(mut o: std.bytes.Bytes, v: View, a: qscan.P2, b: qscan.P2, color: str) {
+    o.push_str("<line x1=\"${sx(v, a)}\" y1=\"${sy(v, a)}\" x2=\"${sx(v, b)}\" y2=\"${sy(v, b)}\" stroke=\"$color\" stroke-width=\"2\"/>\n")
+}
+
+pub fn svg(p: qscan.Plan, title: str) -> str {
+    let lo = qscan.P2 { x: 1000000.0, y: 1000000.0 }
+    let hi = qscan.P2 { x: 0.0 - 1000000.0, y: 0.0 - 1000000.0 }
+    let all = p.outline()
+    for w in p.walls { all.push(w.a()); all.push(w.b()) }
+    for t in p.objects { for c in t.footprint() { all.push(c) } }
+    if all.is_empty() { all.push(qscan.P2 { x: 0.0, y: 0.0 }) }
+    for c in all {
+        lo = qscan.P2 { x: lo.x.min(c.x), y: lo.y.min(c.y) }
+        hi = qscan.P2 { x: hi.x.max(c.x), y: hi.y.max(c.y) }
+    }
+    let pad = 0.7
+    let wide = hi.x - lo.x + pad * 2.0
+    let tall = hi.y - lo.y + pad * 2.0
+    let scale = 1500.0 / wide.max(tall)
+    let v = View { left: lo.x - pad, top: hi.y + pad, scale }
+    let width = qscan.fixed(wide * scale, 0)
+    let height = qscan.fixed(tall * scale + 60.0, 0)
+
+    let o = std.bytes.Bytes.with_capacity(32768)
+    o.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$width\" height=\"$height\" viewBox=\"0 -60 $width $height\" font-family=\"Helvetica, Arial, Noto Sans, DejaVu Sans, Liberation Sans, sans-serif\">\n")
+    o.push_str("<rect x=\"0\" y=\"-60\" width=\"$width\" height=\"$height\" fill=\"#ffffff\"/>\n")
+    o.push_str("<text x=\"30\" y=\"-14\" font-size=\"26\" font-weight=\"600\" fill=\"#16181d\">${escape(title)}</text>\n")
+    if p.floor.len() >= 3 { o.push_str("<path d=\"${path(v, p.outline())}\" fill=\"#f4f3ef\"/>\n") }
+    for t in p.objects {
+        o.push_str("<path d=\"${path(v, t.footprint())}\" fill=\"#dfe7f2\" stroke=\"#6f86a8\" stroke-width=\"1.5\"/>\n")
+    }
+    for i in 0..p.walls.len() {
+        let w = p.walls[i]
+        for b in solid_bits(w) { o.push_str("<path d=\"${path(v, bit_outline(p, i, b))}\" fill=\"#23272f\"/>\n") }
+        for e in w.openings {
+            let l = e.offset - e.width / 2.0
+            let r = e.offset + e.width / 2.0
+            if e.kind == "window" {
+                for k in [0.0f64, 0.5, 1.0] { stroke(mut o, v, along(w, l, w.thickness * k), along(w, r, w.thickness * k), "#2f7fd1") }
+            } else if e.kind == "door" {
+                let hinge = along(w, l, 0.0)
+                let tip = along(w, l, 0.0 - e.width)
+                let shut = along(w, r, 0.0)
+                let radius = qscan.fixed(e.width * scale, 1)
+                stroke(mut o, v, hinge, tip, "#b4552d")
+                o.push_str("<path d=\"M${sx(v, tip)} ${sy(v, tip)} A$radius $radius 0 0 1 ${sx(v, shut)} ${sy(v, shut)}\" fill=\"none\" stroke=\"#b4552d\" stroke-width=\"1.5\"/>\n")
+            }
+        }
+        let d = w.dir()
+        let turn = readable(qscan.degrees(d.y.atan2(d.x)))
+        label(mut o, v, along(w, w.length() / 2.0, w.thickness + 0.22), turn, 21.0, "#16181d", "${w.id}  ${qscan.fixed(w.length(), 2)} m")
+        for e in w.openings {
+            label(mut o, v, along(w, e.offset, w.thickness + 0.07), turn, 14.0, "#5b616c", e.id)
+        }
+    }
+    for t in p.objects {
+        let c = qscan.P2 { x: t.position[0], y: t.position[1] }
+        let tag_ = if t.label == t.id { "" } else { "${t.id}  " }
+        let small = "$tag_${qscan.fixed(t.size[0], 2)} x ${qscan.fixed(t.size[1], 2)}"
+        // Tall, narrow things carry their text sideways, or it would run over the wall beside them.
+        let across: f64 = 0.0
+        let deep: f64 = 0.0
+        for k in t.footprint() {
+            across = across.max((k.x - c.x).abs() * 2.0 * scale)
+            deep = deep.max((k.y - c.y).abs() * 2.0 * scale)
+        }
+        let sideways = across < small.len().to_f64() * 6.6 && deep > across * 1.3
+        let turn = if sideways { 90.0 } else { 0.0 }
+        let gap = 20.0 / scale
+        let under = if sideways { qscan.P2 { x: c.x + gap, y: c.y } } else { qscan.P2 { x: c.x, y: c.y - gap } }
+        label(mut o, v, c, turn, 17.0, "#2c405e", t.label)
+        label(mut o, v, under, turn, 13.0, "#5f7391", small)
+    }
+    o.push_str("</svg>\n")
+    std.text.from_utf8_lossy(o)
+}

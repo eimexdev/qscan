@@ -1,0 +1,14 @@
+namespace qscan.qr_tests
+
+test "codes of every size hold their text, and too much is refused" {
+    let text = ""
+    let last: u64 = 0
+    while qscan.qr.encode(text) is .Some(c) {
+        assert c.size >= last && (c.size - 17) % 4 == 0 && c.dark.len() == c.size * c.size
+        last = c.size
+        text.push("0123456789abcdef0123")
+    }
+    assert last == 97
+    // 858 bytes is what the largest size holds.
+    assert text.len() == 860
+}

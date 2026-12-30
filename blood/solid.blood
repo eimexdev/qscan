@@ -1,0 +1,319 @@
+/// Watertight solids with flat faces: the one shape every 3D export is made from.
+namespace qscan
+
+/// Loops index `verts`. The first runs counter-clockwise seen from outside; the rest are holes and
+/// run clockwise.
+pub struct Face { loops: Vec<Vec<u64>> }
+
+pub struct Solid { name: str, verts: Vec<P3>, faces: Vec<Face> }
+
+/// A straight extrusion of `poly` from `z0` up to `z1`.
+pub fn prism(name: str, poly: Vec<P2>, z0: f64, z1: f64) -> Solid {
+    let ring = poly.clone()
+    if poly_area(ring) < 0.0 { ring.reverse() }
+    let n = ring.len()
+    let verts: Vec<P3> = []
+    for p in ring { verts.push(P3 { x: p.x, y: p.y, z: z0 }) }
+    for p in ring { verts.push(P3 { x: p.x, y: p.y, z: z1 }) }
+    let top: Vec<u64> = []
+    let bottom: Vec<u64> = []
+    let faces: Vec<Face> = []
+    for i in 0..n {
+        top.push(n + i)
+        bottom.push(n - 1 - i)
+        let j = (i + 1) % n
+        faces.push(Face { loops: [[i, j, n + j, n + i]] })
+    }
+    faces.push(Face { loops: [move bottom] })
+    faces.push(Face { loops: [move top] })
+    Solid { name: name.clone(), verts, faces }
+}
+
+pub fn Item.footprint(o: Item) -> Vec<P2> {
+    let c = P2 { x: o.position[0], y: o.position[1] }
+    let w = o.size[0] / 2.0
+    let d = o.size[1] / 2.0
+    let out: Vec<P2> = []
+    for p in [P2 { x: 0.0 - w, y: 0.0 - d }, P2 { x: w, y: 0.0 - d }, P2 { x: w, y: d }, P2 { x: 0.0 - w, y: d }] {
+        out.push(c.add(p.rotate(radians(o.rotation))))
+    }
+    out
+}
+
+/// Every solid in the plan: floor slab, walls with their openings cut out, one box per object.
+pub fn Plan.solids(p: Plan) -> Vec<Solid> {
+    let out: Vec<Solid> = []
+    if p.floor.len() >= 3 { out.push(prism("floor", p.outline(), 0.0 - 0.1, 0.0)) }
+    for i in 0..p.walls.len() { push_wall_solids(mut out, p.walls, i) }
+    for o in p.objects {
+        out.push(prism(o.id, o.footprint(), o.position[2], o.position[2] + o.size[2]))
+    }
+    out
+}
+
+/// How far the outer face of wall `i` runs past its inner face at one end, so corners meet in a
+/// clean mitre.
+pub fn mitre(walls: Vec<Wall>, i: u64, end: bool) -> f64 {
+    let w = walls[i]
+    let at = if end { w.b() } else { w.a() }
+    for j in 0..walls.len() {
+        if j == i { continue }
+        let o = walls[j]
+        let meets = if end { o.a() } else { o.b() }
+        if meets.dist(at) > 0.005 { continue }
+        let p = at.add(w.dir().right().scale(w.thickness))
+        let q = meets.add(o.dir().right().scale(o.thickness))
+        if line_cross(p, w.dir(), q, o.dir()) is .Some(x) {
+            let shift = x.sub(at).dot(w.dir())
+            if shift.abs() <= w.thickness.max(o.thickness) * 3.0 { return shift }
+        }
+    }
+    0.0
+}
+
+@derive(Copy)
+struct Span { from: f64, to: f64, sill: f64, top: f64 }
+
+/// Openings clipped to the wall and to each other, left to right.
+fn spans(w: Wall) -> Vec<Span> {
+    let len = w.length()
+    let out: Vec<Span> = []
+    let at: f64 = 0.01
+    let ordered = w.openings.clone()
+    ordered.sort_by({ (a: Opening, b: Opening) -> Ordering => cmp_f64(a.offset, b.offset) })
+    for o in ordered {
+        let from = (o.offset - o.width / 2.0).max(at)
+        let to = (o.offset + o.width / 2.0).min(len - 0.01)
+        let top = (o.sill + o.height).min(w.height)
+        let sill = if o.sill < 0.01 { 0.0 } else { o.sill }
+        if to - from < 0.02 || top - sill < 0.02 { continue }
+        out.push(Span { from, to, sill, top })
+        at = to + 0.01
+    }
+    out
+}
+
+fn push_wall_solids(mut out: Vec<Solid>, walls: Vec<Wall>, i: u64) {
+    let w = walls[i]
+    let len = w.length()
+    let from: f64 = 0.0
+    let piece: Vec<Span> = []
+    let part: u64 = 0
+    for s in spans(w) {
+        let full = s.top >= w.height - 0.01
+        if full && s.sill == 0.0 {
+            // A gap from floor to ceiling leaves two separate walls.
+            part += 1
+            out.push(wall_piece(walls, i, "${w.id}-$part", from, s.from, piece))
+            piece = []
+            from = s.to
+        } else if full {
+            piece.push(Span { top: w.height - 0.01, ..s })
+        } else {
+            piece.push(s)
+        }
+    }
+    let name = if part == 0 { w.id.clone() } else { "${w.id}-${part + 1}" }
+    out.push(wall_piece(walls, i, name, from, len, piece))
+}
+
+/// The wall between `from` and `to`, seen from outside as a profile with doors notched into its
+/// bottom edge and windows as holes, then given its thickness.
+fn wall_piece(walls: Vec<Wall>, i: u64, name: str, from: f64, to: f64, openings: Vec<Span>) -> Solid {
+    let w = walls[i]
+    let h = w.height
+    let loops: Vec<Vec<P2>> = []
+    let edge: Vec<P2> = [P2 { x: from, y: 0.0 }]
+    let holes: Vec<Vec<P2>> = []
+    for s in openings {
+        if s.sill == 0.0 {
+            for p in [P2 { x: s.from, y: 0.0 }, P2 { x: s.from, y: s.top }, P2 { x: s.to, y: s.top }, P2 { x: s.to, y: 0.0 }] { edge.push(p) }
+        } else {
+            holes.push([P2 { x: s.from, y: s.sill }, P2 { x: s.from, y: s.top }, P2 { x: s.to, y: s.top }, P2 { x: s.to, y: s.sill }])
+        }
+    }
+    for p in [P2 { x: to, y: 0.0 }, P2 { x: to, y: h }, P2 { x: from, y: h }] { edge.push(p) }
+    loops.push(move edge)
+    for hole in move holes { loops.push(hole) }
+
+    let first = if from == 0.0 { mitre(walls, i, false) } else { 0.0 }
+    let last = if to == w.length() { mitre(walls, i, true) } else { 0.0 }
+    let out = w.dir().right().scale(w.thickness)
+    let verts: Vec<P3> = []
+    let faces: Vec<Face> = []
+    let inner_face: Vec<Vec<u64>> = []
+    let outer_face: Vec<Vec<u64>> = []
+    for loop_ in loops {
+        let base = verts.len()
+        let n = loop_.len()
+        for p in loop_ {
+            let shift = if p.x == from { first } else if p.x == to { last } else { 0.0 }
+            let q = w.a().add(w.dir().scale(p.x))
+            let r = w.a().add(w.dir().scale(p.x + shift)).add(out)
+            verts.push(P3 { x: q.x, y: q.y, z: p.y })
+            verts.push(P3 { x: r.x, y: r.y, z: p.y })
+        }
+        let inner: Vec<u64> = []
+        let outer: Vec<u64> = []
+        for k in 0..n {
+            let j = (k + 1) % n
+            outer.push(base + 2 * k + 1)
+            inner.push(base + 2 * (n - 1 - k))
+            faces.push(Face { loops: [[base + 2 * k, base + 2 * j, base + 2 * j + 1, base + 2 * k + 1]] })
+        }
+        inner_face.push(move inner)
+        outer_face.push(move outer)
+    }
+    faces.push(Face { loops: move inner_face })
+    faces.push(Face { loops: move outer_face })
+    Solid { name: name.clone(), verts, faces }
+}
+
+/// The unit normal of a face, from its outer loop (Newell's method, so notches are fine).
+pub fn Solid.normal(s: Solid, f: Face) -> P3 {
+    let ring = f.loops[0]
+    let sum = P3 { x: 0.0, y: 0.0, z: 0.0 }
+    let o = s.verts[ring[0]]
+    for i in 1..ring.len() - 1 {
+        sum = sum.add(s.verts[ring[i]].sub(o).cross(s.verts[ring[i + 1]].sub(o)))
+    }
+    sum.unit()
+}
+
+/// Signed volume by the divergence theorem. Positive only if every face points outward.
+pub fn Solid.volume(s: Solid) -> f64 {
+    let total = 0.0
+    for t in s.triangles() {
+        total = total + s.verts[t.a].dot(s.verts[t.b].cross(s.verts[t.c])) / 6.0
+    }
+    total
+}
+
+@derive(Copy)
+pub struct Tri { a: u64, b: u64, c: u64 }
+
+pub fn Solid.triangles(s: Solid) -> Vec<Tri> {
+    let out: Vec<Tri> = []
+    for f in s.faces {
+        let n = s.normal(f)
+        // Flatten onto the plane, keeping counter-clockwise order.
+        let u = if n.z.abs() > 0.9 { P3 { x: 1.0, y: 0.0, z: 0.0 } } else { P3 { x: 0.0 - n.y, y: n.x, z: 0.0 }.unit() }
+        let v = n.cross(u)
+        let rings: Vec<Vec<Dot>> = []
+        for ring in f.loops {
+            let flat: Vec<Dot> = []
+            for i in ring {
+                let p = s.verts[i]
+                flat.push(Dot { id: i, p: P2 { x: p.dot(u), y: p.dot(v) } })
+            }
+            rings.push(move flat)
+        }
+        ear_clip(bridge(move rings), mut out)
+    }
+    out
+}
+
+@derive(Copy)
+struct Dot { id: u64, p: P2 }
+
+/// Joins each hole to the outer ring with a zero-width slit, rightmost hole first.
+fn bridge(move rings: Vec<Vec<Dot>>) -> Vec<Dot> {
+    let ring = rings[0].clone()
+    let holes: Vec<Vec<Dot>> = []
+    for i in 1..rings.len() { holes.push(rings[i].clone()) }
+    holes.sort_by({ (a: Vec<Dot>, b: Vec<Dot>) -> Ordering => cmp_f64(max_x(b), max_x(a)) })
+    for hole in holes {
+        let start: u64 = 0
+        for i in 0..hole.len() { if hole[i].p.x > hole[start].p.x { start = i } }
+        let h = hole[start]
+        let best: Option<u64> = .None
+        let best_d = 0.0
+        for i in 0..ring.len() {
+            let d = ring[i].p.dist(h.p)
+            let nearer = if best is .Some(_) { d < best_d } else { true }
+            if nearer && sees(ring, i, h.p) && !crosses(hole, ring[i].p, h.p) {
+                best = .Some(i)
+                best_d = d
+            }
+        }
+        let at = best ?? 0
+        let joined: Vec<Dot> = []
+        for i in 0..at + 1 { joined.push(ring[i]) }
+        for k in 0..hole.len() + 1 { joined.push(hole[(start + k) % hole.len()]) }
+        for i in at..ring.len() { joined.push(ring[i]) }
+        ring = move joined
+    }
+    ring
+}
+
+fn max_x(ring: Vec<Dot>) -> f64 {
+    let m = ring[0].p.x
+    for d in ring { m = m.max(d.p.x) }
+    m
+}
+
+fn turn(a: P2, b: P2, c: P2) -> f64 { b.sub(a).cross(c.sub(a)) }
+
+/// Whether `ring[i]` can be joined to `p` without leaving the polygon.
+fn sees(ring: Vec<Dot>, i: u64, p: P2) -> bool {
+    let n = ring.len()
+    let prev = ring[(i + n - 1) % n].p
+    let here = ring[i].p
+    let next = ring[(i + 1) % n].p
+    let inside = if turn(prev, here, next) >= 0.0 {
+        turn(prev, here, p) > 0.0 && turn(here, next, p) > 0.0
+    } else {
+        turn(prev, here, p) > 0.0 || turn(here, next, p) > 0.0
+    }
+    inside && !crosses(ring, here, p)
+}
+
+fn crosses(ring: Vec<Dot>, a: P2, b: P2) -> bool {
+    let n = ring.len()
+    for i in 0..n {
+        let c = ring[i].p
+        let d = ring[(i + 1) % n].p
+        if c == a || d == a || c == b || d == b { continue }
+        if (turn(a, b, c) > 0.0) != (turn(a, b, d) > 0.0) && (turn(c, d, a) > 0.0) != (turn(c, d, b) > 0.0) { return true }
+    }
+    false
+}
+
+fn ear_clip(move ring: Vec<Dot>, mut out: Vec<Tri>) {
+    while ring.len() > 3 {
+        let n = ring.len()
+        let cut: Option<u64> = .None
+        for i in 0..n {
+            if is_ear(ring, i) { cut = .Some(i); break }
+        }
+        // Rounding can leave a sliver with no strict ear; drop a flat corner and carry on.
+        let i = cut ?? flattest(ring)
+        out.push(Tri { a: ring[(i + n - 1) % n].id, b: ring[i].id, c: ring[(i + 1) % n].id })
+        let _ = ring.remove(i) ?? ring[0]
+    }
+    if ring.len() == 3 { out.push(Tri { a: ring[0].id, b: ring[1].id, c: ring[2].id }) }
+}
+
+fn is_ear(ring: Vec<Dot>, i: u64) -> bool {
+    let n = ring.len()
+    let a = ring[(i + n - 1) % n].p
+    let b = ring[i].p
+    let c = ring[(i + 1) % n].p
+    if turn(a, b, c) <= 0.0000000001 { return false }
+    for d in ring {
+        if d.p == a || d.p == b || d.p == c { continue }
+        if turn(a, b, d.p) >= 0.0 && turn(b, c, d.p) >= 0.0 && turn(c, a, d.p) >= 0.0 { return false }
+    }
+    true
+}
+
+fn flattest(ring: Vec<Dot>) -> u64 {
+    let n = ring.len()
+    let best: u64 = 0
+    let least: f64 = 1000000000.0
+    for i in 0..n {
+        let t = turn(ring[(i + n - 1) % n].p, ring[i].p, ring[(i + 1) % n].p).abs()
+        if t < least { least = t; best = i }
+    }
+    best
+}

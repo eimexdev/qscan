@@ -1,0 +1,264 @@
+/// QR codes, for a link too long to type: bytes, at the lowest error correction, which is plenty on a screen.
+namespace qscan.qr
+
+pub struct Code { size: u64, dark: Vec<bool>, fixed: Vec<bool> }
+
+/// Error correction bytes per block, and blocks, for versions 1 to 20.
+const CHECKS: [u64; 20] = [7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28]
+const BLOCKS: [u64; 20] = [1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8]
+
+/// Bytes a version holds in all, data and error correction.
+fn room_in(v: u64) -> u64 {
+    let bits = (16 * v + 128) * v + 64
+    if v >= 2 {
+        let n = v / 7 + 2
+        bits -= (25 * n - 10) * n - 55
+        if v >= 7 { bits -= 36 }
+    }
+    bits / 8
+}
+
+/// Multiplies in the field QR codes use, GF(256) with 0x11D.
+fn times(a: u64, b: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..8 {
+        out = (out << 1) ^ ((out >> 7) * 285)
+        out = out ^ (((b >> (7 - i)) & 1) * a)
+    }
+    out
+}
+
+/// The error correction bytes for one block.
+fn checks(data: [u64], degree: u64) -> Vec<u64> {
+    let by: Vec<u64> = []
+    for i in 0..degree { by.push(if i + 1 == degree { 1 } else { 0 }) }
+    let root: u64 = 1
+    for _ in 0..degree {
+        for j in 0..degree {
+            by[j] = times(by[j], root)
+            if j + 1 < degree { by[j] = by[j] ^ by[j + 1] }
+        }
+        root = times(root, 2)
+    }
+    let left: Vec<u64> = []
+    for _ in 0..degree { left.push(0) }
+    for d in data {
+        let k = d ^ left[0]
+        for j in 0..degree {
+            let next = if j + 1 < degree { left[j + 1] } else { 0 }
+            left[j] = next ^ times(by[j], k)
+        }
+    }
+    left
+}
+
+fn put(mut bits: Vec<bool>, value: u64, count: u64) {
+    for i in 0..count { bits.push((value >> (count - 1 - i)) & 1 == 1) }
+}
+
+/// The text as bytes, cut into blocks, each with its error correction, and dealt out in turn.
+fn stream(text: str, v: u64) -> Vec<u64> {
+    let total = room_in(v)
+    let blocks = BLOCKS[v - 1]
+    let degree = CHECKS[v - 1]
+    let space = total - blocks * degree
+    let bits: Vec<bool> = []
+    put(mut bits, 4, 4)
+    put(mut bits, text.len(), if v < 10 { 8 } else { 16 })
+    for i in 0..text.len() { put(mut bits, text.byte(i).to_u64(), 8) }
+    put(mut bits, 0, std.num.min(4, space * 8 - bits.len()))
+    while bits.len() % 8 != 0 { bits.push(false) }
+    let data: Vec<u64> = []
+    for i in 0..bits.len() / 8 {
+        let b: u64 = 0
+        for j in 0..8 { b = b * 2 + if bits[i * 8 + j] { 1 } else { 0 } }
+        data.push(b)
+    }
+    let pad = false
+    while data.len() < space { data.push(if pad { 17 } else { 236 }); pad = !pad }
+
+    let short = blocks - total % blocks
+    let size = total / blocks - degree
+    let parts: Vec<Vec<u64>> = []
+    let ends: Vec<Vec<u64>> = []
+    let at: u64 = 0
+    for i in 0..blocks {
+        let n = size + if i < short { 0 } else { 1 }
+        let part: Vec<u64> = []
+        for j in 0..n { part.push(data[at + j]) }
+        ends.push(checks(part, degree))
+        parts.push(move part)
+        at += n
+    }
+    let out: Vec<u64> = []
+    for j in 0..size + 1 { for p in parts { if j < p.len() { out.push(p[j]) } } }
+    for j in 0..degree { for e in ends { out.push(e[j]) } }
+    out
+}
+
+fn Code.set(mut c: Code, x: u64, y: u64, dark: bool) {
+    c.dark[y * c.size + x] = dark
+    c.fixed[y * c.size + x] = true
+}
+
+fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The parts every code has: corner squares, timing lines, alignment squares and the version.
+fn Code.frame(mut c: Code, v: u64) {
+    let n = c.size
+    for i in 0..n { c.set(6, i, i % 2 == 0); c.set(i, 6, i % 2 == 0) }
+    let near: u64 = 3
+    for mid in [(near, near), (n - 4, near), (near, n - 4)] {
+        for y in 0..n { for x in 0..n {
+            let far = std.num.max(apart(x, mid.0), apart(y, mid.1))
+            if far <= 4 { c.set(x, y, far != 2 && far != 4) }
+        } }
+    }
+    if v >= 2 {
+        let count = v / 7 + 2
+        let step = (v * 4 + count * 2 + 1) / (count * 2 - 2) * 2
+        let at: Vec<u64> = [6]
+        for i in 0..count - 1 { at.push(n - 7 - (count - 2 - i) * step) }
+        for i in 0..count { for j in 0..count {
+            if (i == 0 && j == 0) || (i == 0 && j == count - 1) || (i == count - 1 && j == 0) { continue }
+            for dy in 0..5 { for dx in 0..5 {
+                c.set(at[i] + dx - 2, at[j] + dy - 2, std.num.max(apart(dx, 2), apart(dy, 2)) != 1)
+            } }
+        } }
+    }
+    if v >= 7 {
+        let left = v
+        for _ in 0..12 { left = (left << 1) ^ ((left >> 11) * 7973) }
+        let bits = (v << 12) | left
+        for i in 0..18 {
+            let on = (bits >> i) & 1 == 1
+            c.set(n - 11 + i % 3, i / 3, on)
+            c.set(i / 3, n - 11 + i % 3, on)
+        }
+    }
+    c.format(0)
+}
+
+/// Writes which mask is in use, twice.
+fn Code.format(mut c: Code, mask: u64) {
+    let n = c.size
+    let data = 8 | mask
+    let left = data
+    for _ in 0..10 { left = (left << 1) ^ ((left >> 9) * 1335) }
+    let bits = ((data << 10) | left) ^ 21522
+    for i in 0..15 {
+        let on = (bits >> i) & 1 == 1
+        if i < 6 { c.set(8, i, on) } else if i < 8 { c.set(8, i + 1, on) } else if i == 8 { c.set(7, 8, on) } else { c.set(14 - i, 8, on) }
+        if i < 8 { c.set(n - 1 - i, 8, on) } else { c.set(8, n - 15 + i, on) }
+    }
+    c.set(8, n - 8, true)
+}
+
+/// Fills the free squares, two columns at a time, going up and down from the right.
+fn Code.fill(mut c: Code, data: Vec<u64>) {
+    let n = c.size
+    let at: u64 = 0
+    let right = n - 1
+    let up = true
+    while true {
+        for k in 0..n {
+            let y = if up { n - 1 - k } else { k }
+            for x in [right, right - 1] {
+                if c.fixed[y * n + x] { continue }
+                if at < data.len() * 8 { c.dark[y * n + x] = (data[at / 8] >> (7 - at % 8)) & 1 == 1 }
+                at += 1
+            }
+        }
+        up = !up
+        if right == 1 { break }
+        right -= if right == 8 { 3 } else { 2 }
+    }
+}
+
+fn Code.mask(mut c: Code, mask: u64) {
+    for y in 0..c.size { for x in 0..c.size {
+        if c.fixed[y * c.size + x] { continue }
+        let flip = match mask {
+            0 => (x + y) % 2 == 0,
+            1 => y % 2 == 0,
+            2 => x % 3 == 0,
+            3 => (x + y) % 3 == 0,
+            4 => (x / 3 + y / 2) % 2 == 0,
+            5 => x * y % 2 + x * y % 3 == 0,
+            6 => (x * y % 2 + x * y % 3) % 2 == 0,
+            _ => ((x + y) % 2 + x * y % 3) % 2 == 0,
+        }
+        if flip { c.dark[y * c.size + x] = !c.dark[y * c.size + x] }
+    } }
+}
+
+/// How hard it is to read: long runs of one colour and solid squares count against it.
+fn Code.cost(c: Code) -> u64 {
+    let n = c.size
+    let out: u64 = 0
+    for a in 0..n {
+        let across: u64 = 0
+        let down: u64 = 0
+        for b in 0..n {
+            across = if b > 0 && c.dark[a * n + b] == c.dark[a * n + b - 1] { across + 1 } else { 1 }
+            down = if b > 0 && c.dark[b * n + a] == c.dark[(b - 1) * n + a] { down + 1 } else { 1 }
+            for run in [across, down] { out += if run == 5 { 3 } else if run > 5 { 1 } else { 0 } }
+            if across > 1 && a > 0 && c.dark[(a - 1) * n + b] == c.dark[a * n + b] && c.dark[(a - 1) * n + b - 1] == c.dark[a * n + b] { out += 3 }
+        }
+    }
+    out
+}
+
+/// The smallest code that holds `text`, or nothing past 858 bytes.
+pub fn encode(text: str) -> Option<Code> {
+    for v in 1..21 {
+        let space = (room_in(v) - BLOCKS[v - 1] * CHECKS[v - 1]) * 8
+        let head: u64 = if v < 10 { 12 } else { 20 }
+        if head + text.len() * 8 > space { continue }
+        let c = Code { size: v * 4 + 17, dark: [], fixed: [] }
+        for _ in 0..c.size * c.size { c.dark.push(false); c.fixed.push(false) }
+        c.frame(v)
+        c.fill(stream(text, v))
+        let best: u64 = 0
+        let least: u64 = 18446744073709551615
+        for m in 0..8 {
+            c.mask(m)
+            c.format(m)
+            let cost = c.cost()
+            if cost < least { least = cost; best = m }
+            // Masking twice is not masking.
+            c.mask(m)
+        }
+        c.mask(best)
+        c.format(best)
+        return .Some(move c)
+    }
+    .None
+}
+
+/// Whether to draw a square of the code, or of the blank edge two squares wide around it.
+fn Code.ink(c: Code, x: u64, y: u64, color: bool) -> bool {
+    let dark = x >= 2 && y >= 2 && x < c.size + 2 && y < c.size + 2 && c.dark[(y - 2) * c.size + x - 2]
+    dark == color
+}
+
+/// Draws it with half blocks, two rows to a line. `color` sets black on white; without it the light
+/// squares are the ones drawn, for the light text on dark most screens use.
+pub fn Code.art(c: Code, color: bool) -> str {
+    let out = ""
+    let n = c.size + 4
+    let y: u64 = 0
+    while y < n {
+        if color { out.push("\u{1b}[38;5;16;48;5;231m") }
+        for x in 0..n {
+            let top = c.ink(x, y, color)
+            // The last line has only half a row left, which stays blank.
+            let low = y + 1 < n && c.ink(x, y + 1, color)
+            out.push(if top && low { "█" } else if top { "▀" } else if low { "▄" } else { " " })
+        }
+        if color { out.push("\u{1b}[0m") }
+        out.push("\n")
+        y += 2
+    }
+    out
+}

@@ -1,0 +1,153 @@
+/// Opens this computer to the paired phone, for as long as one command needs it and no longer.
+/// dumbpipe (iroh) finds the way between the two; it hands the bytes to a loopback-only listener here.
+namespace qscan
+
+@derive(std.Json)
+pub struct Config { key: str, token: str }
+
+/// What to wait for.
+@derive(Copy, std.Eq)
+pub enum Goal { Phone, Scan }
+
+/// What one connection brought.
+pub enum Got { Nothing, Phone, Scan }
+
+const NO_PIPE: str = "dumbpipe is missing. It comes with qscan, in the same archive: put both in a folder on your PATH"
+
+/// This computer's identity, made once. `fresh_token` also unpairs every phone.
+pub fn config(home: str, fresh_token: bool) -> Config needs { std.sys.Fs, std.sys.Random } fails { Oops, std.sys.IoError } {
+    let path = "$home/config.json"
+    if std.sys.Fs.exists(path)? {
+        let c = try { std.json.decode<Config>(read_text(path)?)? } catch {
+            std.json.Bad { .. } => fail Oops { why: "$path is damaged; delete it and pair again" },
+            Oops { why } => fail Oops { why },
+        }
+        if !fresh_token { return c }
+        c.token = secret()?
+        std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(c)))?
+        return c
+    }
+    let c = Config { key: secret()?, token: secret()? }
+    // `Fs.write` creates the file readable by its owner only.
+    std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(c)))?
+    c
+}
+
+fn secret() -> str needs { std.sys.Random } fails { Oops } {
+    try { hex(std.sys.Random.bytes(32)?) } catch { _ => fail Oops { why: "the system has no randomness to give" } }
+}
+
+pub fn computer_name() -> str needs { std.sys.Process, std.sys.Env } {
+    if std.os.target() is .Windows { return std.sys.Env.hostname() ?? "this computer" }
+    let c = std.sys.command("scutil")
+    std.sys.arg(mut c, "--get")
+    std.sys.arg(mut c, "ComputerName")
+    let said = try { std.sys.Process.run_status(c)?.stdout.trim() } catch { _ => "" }
+    if said.is_empty() { std.sys.Env.hostname() ?? "this computer" } else { said }
+}
+
+/// Starts dumbpipe so that it can't outlive this process, however this process goes. Windows sees to
+/// that when it is started in a group of its own. Elsewhere a helper holds the other end of its
+/// standard input, and ends it when that closes.
+fn start_pipe(home: str, key: str, port: u16) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError }
+{
+    let windows = std.os.target() is .Windows
+    let c = std.sys.command(if windows { "dumbpipe" } else { "/bin/sh" })
+    let args: Vec<str> = if windows { ["listen-tcp", "--host"] } else { [
+        "-c", "exec 3<&0; (read -r _ <&3; kill $$$$ 2>/dev/null) & exec dumbpipe listen-tcp --host \"$1\" </dev/null 3<&-", "qscan",
+    ] }
+    args.push("127.0.0.1:$port")
+    for a in args { std.sys.arg(mut c, a) }
+    let env: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        // The key goes by environment, never on the command line where `ps` would show it.
+        if kv.0 != "IROH_SECRET" && !kv.0.is_empty() { env.push("${kv.0}=${kv.1}") }
+    }
+    env.push("IROH_SECRET=$key")
+    c.env = .Some(env)
+    std.sys.spawn_io(c, std.sys.SpawnOptions {
+        stdin: if windows { .Null } else { .Pipe },
+        stdout: .Null,
+        stderr: .File { path: "$home/dumbpipe.log" },
+        own_group: windows,
+        reset_sigpipe: true,
+    })?
+}
+
+/// The address dumbpipe printed once it was reachable.
+pub fn find_ticket(log: str) -> Option<str> {
+    for line in log.lines() {
+        let words = line.trim().split(" ")
+        if words.len() == 3 && words[0] == "dumbpipe" && words[1] == "connect-tcp" { return .Some(words[2].clone()) }
+    }
+    .None
+}
+
+/// Waits for the phone, then closes up again.
+pub fn listen(goal: Goal, seconds: u64)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { Oops, std.sys.IoError }
+{
+    let home = make_home()?
+    let lock = std.sys.Fs.open("$home/lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let held = try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)
+    if held.is_err() { fail Oops { why: "another qscan is already waiting for the phone" } }
+
+    let conf = config(home, false)?
+    let name = computer_name()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let pipe = try { start_pipe(home, conf.key, std.sys.Net.local_port(listener)?)? } catch {
+        std.sys.IoError { path, kind } => fail Oops { why: if kind == .NotFound { NO_PIPE } else { "can't start dumbpipe: $path: $kind" } },
+    }
+    defer std.sys.IoChild.abort(move pipe)
+
+    let online = false
+    let began = std.sys.Clock.now()
+    while std.sys.Clock.now() - began < seconds * 1000000000 {
+        if !online {
+            if find_ticket(std.sys.Fs.read_text("$home/dumbpipe.log") ?? "") is .Some(address) {
+                online = true
+                if goal == .Phone { show_code(home, address, conf.token, name)? }
+                else { std.sys.Stdio.eprintln("Ready. In qScan on the iPhone, open the scan and tap Send.") }
+            }
+        }
+        if pipe.try_wait()? is .Some(_) {
+            let log = std.sys.Fs.read_text("$home/dumbpipe.log") ?? ""
+            fail Oops { why: if log.contains("not found") { NO_PIPE } else { "dumbpipe stopped: ${log.trim()}" } }
+        }
+        let next = try std.sys.Net.accept_nonblocking(listener)
+        match move next {
+            .Ok(fd) => {
+                match greet(move fd, home, conf.token, name) {
+                    .Scan => return (),
+                    .Phone => { if goal == .Phone { return () } },
+                    .Nothing => (),
+                }
+            }
+            .Err(e) => {
+                if e.kind != .WouldBlock { fail e.clone() }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+        }
+    }
+    let todo = if goal is .Phone { "Run this again for a fresh try" } else { "qScan has to be open on it, with Send tapped" }
+    fail Oops { why: "nothing came from the phone in $seconds seconds. $todo" }
+}
+
+/// One connection, start to finish. A failed one is reported and the wait goes on.
+fn greet(move fd: std.os.Fd, home: str, token: str, name: str) -> Got
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    defer std.sys.Net.close_quiet(move fd)
+    let got = try { receive(fd, token, name, home)? } catch {
+        Oops { why } => { std.sys.Stdio.eprintln("qscan: $why"); .Nothing },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("qscan: $path: $kind"); .Nothing },
+    }
+    // Closing first could cost the phone the answer it was just sent, good or bad.
+    wait_for_close(fd)
+    got
+}

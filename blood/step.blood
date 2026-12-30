@@ -1,0 +1,155 @@
+/// STEP AP214 writer: an assembly of named solids in millimetres, for Fusion, FreeCAD, Onshape,
+/// SolidWorks and Rhino.
+namespace qscan.step
+
+struct Out { text: std.bytes.Bytes, next: u64 }
+
+fn put(mut o: Out, line: str) -> u64 {
+    let id = o.next
+    o.next += 1
+    o.text.push_str("#$id=$line;\n")
+    id
+}
+
+fn num(x: f64) -> str {
+    let r = (x * 1000000.0).round() / 1000000.0
+    let s = qscan.fixed(if r == 0.0 { 0.0 } else { r }, 6)
+    while s.ends_with("0") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+fn quote(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        // STEP strings are ASCII; anything else becomes an underscore.
+        if c == 39 { out.push("''") } else if c == 92 { out.push("/") } else if c < 32 || c > 126 { out.push("_") } else {
+            out.push(s_of(c.to_u8()))
+        }
+    }
+    "'$out'"
+}
+
+fn s_of(b: u8) -> str { std.text.from_utf8_lossy([b]) }
+
+fn refs(ids: Vec<u64>) -> str {
+    let out = "("
+    for i in 0..ids.len() {
+        if i > 0 { out.push(",") }
+        out.push("#${ids[i]}")
+    }
+    out.push(")")
+    out
+}
+
+fn point(mut o: Out, p: qscan.P3) -> u64 { put(mut o, "CARTESIAN_POINT('',(${num(p.x)},${num(p.y)},${num(p.z)}))") }
+fn direction(mut o: Out, d: qscan.P3) -> u64 { put(mut o, "DIRECTION('',(${num(d.x)},${num(d.y)},${num(d.z)}))") }
+
+fn axes(mut o: Out, at: qscan.P3, z: qscan.P3, x: qscan.P3) -> u64 {
+    let p = point(mut o, at)
+    let a = direction(mut o, z)
+    let b = direction(mut o, x)
+    put(mut o, "AXIS2_PLACEMENT_3D('',#$p,#$a,#$b)")
+}
+
+fn solid(mut o: Out, s: qscan.Solid) -> u64 {
+    let points: Vec<u64> = []
+    let corners: Vec<u64> = []
+    for v in s.verts {
+        let p = point(mut o, v.scale(1000.0))
+        points.push(p)
+        corners.push(put(mut o, "VERTEX_POINT('',#$p)"))
+    }
+    let edges: Map<(u64, u64), u64> = Map.new()
+    let faces: Vec<u64> = []
+    for f in s.faces {
+        let bounds: Vec<u64> = []
+        for k in 0..f.loops.len() {
+            let ring = f.loops[k]
+            let around: Vec<u64> = []
+            for i in 0..ring.len() {
+                let a = ring[i]
+                let b = ring[(i + 1) % ring.len()]
+                let key = if a < b { (a, b) } else { (b, a) }
+                let edge = if edges.lookup(key) is .Some(e) { e } else {
+                    let from = s.verts[key.0]
+                    let along = s.verts[key.1].sub(from)
+                    let d = direction(mut o, along.unit())
+                    let v = put(mut o, "VECTOR('',#$d,1.)")
+                    let l = put(mut o, "LINE('',#${points[key.0]},#$v)")
+                    let made = put(mut o, "EDGE_CURVE('',#${corners[key.0]},#${corners[key.1]},#$l,.T.)")
+                    edges.insert(key, made)
+                    made
+                }
+                let same = if a < b { ".T." } else { ".F." }
+                around.push(put(mut o, "ORIENTED_EDGE('',*,*,#$edge,$same)"))
+            }
+            let ring_id = put(mut o, "EDGE_LOOP('',${refs(around)})")
+            let kind = if k == 0 { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }
+            bounds.push(put(mut o, "$kind('',#$ring_id,.T.)"))
+        }
+        let ring = f.loops[0]
+        let n = s.normal(f)
+        let x = s.verts[ring[1]].sub(s.verts[ring[0]]).unit()
+        let at = axes(mut o, s.verts[ring[0]].scale(1000.0), n, x)
+        let plane = put(mut o, "PLANE('',#$at)")
+        faces.push(put(mut o, "ADVANCED_FACE('',${refs(bounds)},#$plane,.T.)"))
+    }
+    let shell = put(mut o, "CLOSED_SHELL('',${refs(faces)})")
+    put(mut o, "MANIFOLD_SOLID_BREP(${quote(s.name)},#$shell)")
+}
+
+@derive(Copy)
+struct Shared { app: u64, context: u64, part_context: u64 }
+
+/// A product called `name`; returns its definition and the shape attached to it.
+fn product(mut o: Out, c: Shared, name: str, move shape: str) -> (u64, u64) {
+    let q = quote(name)
+    let p = put(mut o, "PRODUCT($q,$q,'',(#${c.part_context}))")
+    let _ = put(mut o, "PRODUCT_RELATED_PRODUCT_CATEGORY('part',$$,(#$p))")
+    let formation = put(mut o, "PRODUCT_DEFINITION_FORMATION('','',#$p)")
+    let design = put(mut o, "PRODUCT_DEFINITION_CONTEXT('part definition',#${c.app},'design')")
+    let def = put(mut o, "PRODUCT_DEFINITION('design','',#$formation,#$design)")
+    let def_shape = put(mut o, "PRODUCT_DEFINITION_SHAPE('','',#$def)")
+    let rep = put(mut o, shape)
+    let _ = put(mut o, "SHAPE_DEFINITION_REPRESENTATION(#$def_shape,#$rep)")
+    (def, rep)
+}
+
+pub fn write(name: str, solids: Vec<qscan.Solid>, stamp: str) -> std.bytes.Bytes {
+    let o = Out { text: std.bytes.Bytes.with_capacity(262144), next: 1 }
+    o.text.push_str("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('qscan room model'),'2;1');\n")
+    o.text.push_str("FILE_NAME(${quote(name)},'$stamp',(''),(''),'qscan','qscan','');\n")
+    o.text.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n")
+    let app = put(mut o, "APPLICATION_CONTEXT('automotive design')")
+    let _ = put(mut o, "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#$app)")
+    let part_context = put(mut o, "PRODUCT_CONTEXT('',#$app,'mechanical')")
+    let mm = put(mut o, "(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))")
+    let rad = put(mut o, "(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($$,.RADIAN.))")
+    let sr = put(mut o, "(NAMED_UNIT(*) SI_UNIT($$,.STERADIAN.) SOLID_ANGLE_UNIT())")
+    let tol = put(mut o, "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-3),#$mm,'distance_accuracy_value','')")
+    let context = put(mut o, "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#$tol)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#$mm,#$rad,#$sr)) REPRESENTATION_CONTEXT('',''))")
+    let c = Shared { app, context, part_context }
+
+    let zero = qscan.P3 { x: 0.0, y: 0.0, z: 0.0 }
+    let up = qscan.P3 { x: 0.0, y: 0.0, z: 1.0 }
+    let east = qscan.P3 { x: 1.0, y: 0.0, z: 0.0 }
+    let root_axes = axes(mut o, zero, up, east)
+    let slots: Vec<u64> = [root_axes]
+    for _ in solids { slots.push(axes(mut o, zero, up, east)) }
+    let root = product(mut o, c, name, "SHAPE_REPRESENTATION(${quote(name)},${refs(slots)},#$context)")
+
+    for i in 0..solids.len() {
+        let s = solids[i]
+        let brep = solid(mut o, s)
+        let own = axes(mut o, zero, up, east)
+        let part = product(mut o, c, s.name, "ADVANCED_BREP_SHAPE_REPRESENTATION(${quote(s.name)},(#$own,#$brep),#$context)")
+        let use_ = put(mut o, "NEXT_ASSEMBLY_USAGE_OCCURRENCE('${i + 1}',${quote(s.name)},'',#${root.0},#${part.0},$$)")
+        let use_shape = put(mut o, "PRODUCT_DEFINITION_SHAPE('','',#$use_)")
+        let move_ = put(mut o, "ITEM_DEFINED_TRANSFORMATION('','',#$own,#${slots[i + 1]})")
+        let link = put(mut o, "(REPRESENTATION_RELATIONSHIP('','',#${part.1},#${root.1}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#$move_) SHAPE_REPRESENTATION_RELATIONSHIP())")
+        let _ = put(mut o, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#$link,#$use_shape)")
+    }
+    o.text.push_str("ENDSEC;\nEND-ISO-10303-21;\n")
+    let Out { text, .. } = move o
+    text
+}

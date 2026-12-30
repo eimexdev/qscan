@@ -1,0 +1,76 @@
+# Builds and tests the qscan command on every system it supports. A version tag also publishes it.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: ["blood/**", "scripts/**", ".github/workflows/release.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, blood: macos-arm64.tar.gz, tools: macos-aarch64, name: qscan-macos-arm64.tar.gz }
+          - { os: ubuntu-24.04, blood: linux-x86_64.tar.gz, tools: linux-x86_64, name: qscan-linux-x86_64.tar.gz }
+          - { os: windows-2025, blood: windows-x86_64.zip, tools: windows-x86_64, name: qscan-windows-x86_64.zip, exe: .exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' blood/package.blood)
+          mkdir toolchain && cd toolchain
+          file="blood-$v-${{ matrix.blood }}"
+          gh release download "v$v" -R anomalyco/blood -p "$file" -p SHA256SUMS.txt
+          grep " \*\{0,1\}$file\$" SHA256SUMS.txt > sum
+          if command -v sha256sum >/dev/null; then sha256sum -c sum; else shasum -a 256 -c sum; fi
+          case "$file" in *.zip) 7z x -y "$file" >/dev/null ;; *) tar -xzf "$file" ;; esac
+          dirname "$PWD/$(find . -name "blood${{ matrix.exe }}" -type f | head -1)" | { read -r d; [ -z "${{ matrix.exe }}" ] || d=$(cygpath -w "$d"); echo "$d"; } >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          mkdir -p dist
+          (cd blood && blood build -o "../dist/qscan${{ matrix.exe }}")
+          scripts/fetch-tools ${{ matrix.tools }} dist
+          said=$("dist/qscan${{ matrix.exe }}" --version | tr -d '\r')
+          echo "$said"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then [ "$said" = "qscan ${GITHUB_REF_NAME#v}" ]; fi
+      - name: Test
+        run: |
+          (cd blood && blood test)
+          export PATH="$PWD/dist:$PATH"
+          python3 scripts/fake_phone.py "dist/qscan${{ matrix.exe }}" build/room
+          "dist/qscan${{ matrix.exe }}" export build/room build/room.png
+      - name: Pack
+        run: |
+          cd dist
+          case "${{ matrix.name }}" in *.zip) 7z a "../${{ matrix.name }}" ./* ;; *) tar -czf "../${{ matrix.name }}" * ;; esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}
+          if-no-files-found: error
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum qscan-* > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --generate-notes qscan-* SHA256SUMS.txt

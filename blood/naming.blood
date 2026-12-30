@@ -1,0 +1,300 @@
+/// What things are. The scanner knows sixteen kinds of thing, and calls a dresser, a wardrobe and a
+/// bookcase all "storage". So the phone's language model is shown the best photos of each one, and
+/// this file decides which photos those are, what to ask, and what to make of the answers.
+namespace qscan
+
+/// Every name a thing can get: the name | what the scanner may have called it | how low and how tall
+/// one can be, in metres, and how wide if that matters | other words for it. The scanner's likeliest
+/// word comes first, and so do the commonest names, since those are the examples in the question.
+const NAMES: str = """
+bookshelf | storage | 0.4 4 | bookcase, book shelf, book case, bookshelves
+dresser | storage table | 0.4 1.7 | chest of drawers, drawers, drawer, drawer unit, chest, bureau, tallboy
+nightstand | storage table chair | 0.2 1 1.0 | bedside table, night stand, night table, bedside cabinet
+wardrobe | storage | 1.2 4 | armoire
+cabinet | storage refrigerator | 0.2 4 | cabinets, cabinetry, cupboard, cupboards, storage cabinet, hutch, china cabinet, display cabinet
+shelf | storage table | 0 4 | shelves, shelving, shelving unit, shelf unit, wall shelf, rack, storage rack
+TV stand | storage table | 0.15 1.1 | television stand, tv console, tv cabinet, tv unit, media console, media cabinet, media unit, entertainment center, entertainment unit
+desk | storage table | 0.5 1.9 | computer desk, writing desk, standing desk, office desk
+kitchen cabinet | storage | 0.2 4 | kitchen cabinets, kitchen cupboard, kitchen unit
+kitchen counter | storage table | 0.6 1.3 | counter, countertop, kitchen countertop
+kitchen island | storage table | 0.6 1.3 | island
+sideboard | storage table | 0.4 1.4 | buffet, credenza, buffet table, buffet cabinet
+filing cabinet | storage | 0.4 1.7 1.6 | file cabinet
+bathroom vanity | storage table | 0.4 1.3 | vanity, vanity cabinet, vanity unit, sink cabinet
+closet | storage | 1.2 4 | built in closet, built-in closet
+shoe rack | storage | 0.1 2 2.0 | shoe cabinet, shoe shelf
+storage box | storage | 0 1.2 1.6 | box, boxes, cardboard box, storage bin, plastic bin, crate, basket, storage container
+storage chest | storage table chair | 0.2 1 | trunk, toy chest, blanket chest
+laundry basket | storage | 0.2 1.2 1.0 | hamper, laundry hamper
+trash can | storage chair table | 0.2 1.3 0.9 | bin, trash bin, garbage can, garbage bin, waste bin, wastebasket, recycling bin
+coat rack | storage | 0.3 2.6 2.2 | coat stand, clothes rack, garment rack, clothing rack
+suitcase | storage | 0.2 1.2 1.0 | luggage
+refrigerator | storage refrigerator | 0.4 2.4 1.6 | fridge
+mini fridge | storage refrigerator | 0.3 1.3 0.9 | mini refrigerator, small refrigerator
+freezer | storage refrigerator | 0.4 2.4 | chest freezer
+wine cooler | storage refrigerator | 0.3 2.2 1.2 | wine fridge, wine refrigerator
+washing machine | storage washer | 0.6 2.2 1.0 | washer, laundry machine
+dryer | storage washer | 0.6 2.2 1.0 | clothes dryer, tumble dryer
+dishwasher | storage washer | 0.5 1.2 1.0 |
+fireplace | storage | 0.4 3 |
+dining table | table | 0.55 1.2 | kitchen table, dinner table
+coffee table | table chair | 0.1 0.7 | center table, centre table, cocktail table
+side table | table storage | 0.2 1 1.0 | end table, accent table, small table
+table | table | 0 2 |
+console table | table | 0.5 1.3 | entry table, entryway table, sofa table, hallway table
+dressing table | table storage | 0.5 1.9 | vanity table, makeup table, make-up table
+workbench | table storage | 0.6 2 | work bench, work table
+pool table | table | 0.6 1.1 | billiard table, billiards table
+ping pong table | table | 0.6 1.1 | table tennis table, ping-pong table
+piano | table storage | 0.6 2 | upright piano, grand piano, digital piano, electric piano, keyboard
+aquarium | table storage television | 0.2 2.4 | fish tank, fish aquarium
+printer | table storage | 0.1 1.5 1.4 |
+treadmill | table storage chair | 0.8 2 |
+exercise bike | chair table storage | 0.7 2 1.6 | stationary bike, exercise bicycle
+bed | bed | 0 4 |
+bunk bed | bed | 1.2 4 | bunkbed
+loft bed | bed | 1.2 4 |
+crib | bed | 0.4 2 1.6 | cot, baby crib, baby cot, playpen
+daybed | bed sofa | 0.2 1.6 | day bed
+sofa bed | bed sofa | 0.2 1.4 | futon, sleeper sofa
+mattress | bed | 0 0.6 | air mattress
+dog bed | bed | 0 0.6 1.5 | pet bed, cat bed
+sofa | sofa bed | 0.3 1.5 | couch, sectional, sectional sofa, corner sofa
+loveseat | sofa | 0.3 1.5 1.8 | love seat
+armchair | sofa chair | 0.6 1.6 1.4 | arm chair, accent chair, lounge chair, wingback chair, club chair
+recliner | sofa chair | 0.6 1.6 1.5 | recliner chair, reclining chair
+bench | sofa chair table | 0.2 1.6 | piano bench
+ottoman | sofa chair table | 0.1 0.8 1.6 | footstool, foot stool, pouf, pouffe, storage ottoman, footrest, hassock
+chair | chair | 0 2 |
+office chair | chair | 0.5 1.7 1.1 | desk chair, computer chair, swivel chair, gaming chair, task chair
+dining chair | chair | 0.5 1.5 1.0 | kitchen chair
+stool | chair table | 0.2 1.4 0.8 | bar stool, barstool, counter stool, step stool
+rocking chair | chair | 0.5 1.6 | rocker, glider
+folding chair | chair | 0.4 1.4 |
+high chair | chair | 0.5 1.5 1.0 | highchair, baby chair, baby high chair
+bean bag | chair sofa | 0.2 1.3 1.5 | beanbag, bean bag chair, beanbag chair
+television | television | 0 4 | tv, flat screen tv, flat-screen tv, television set
+computer monitor | television | 0 2 | monitor, computer screen, computer
+mirror | television | 0 4 | wall mirror
+picture | television | 0 4 | picture frame, painting, framed picture, artwork, poster, photo frame, framed art
+whiteboard | television | 0 4 | white board, blackboard, chalkboard
+projector screen | television | 0 4 | projection screen
+"""
+
+/// `usual` when the scanner's word is the first it would use for one.
+struct Name { name: str, others: Vec<str>, fits: bool, usual: bool }
+
+/// Every name, and whether it suits what the scanner took a thing for and how big it measured.
+fn names_for(o: Thing) -> Vec<Name> {
+    let out: Vec<Name> = []
+    for line in NAMES.split("\n") {
+        let part = line.split("|")
+        if part.len() != 4 { continue }
+        let tall = part[2].trim().split(" ")
+        let wide = if tall.len() > 2 { std.num.parse_f64(tall[2]) ?? 0.0 } else { 100.0 }
+        let kinds = part[1].trim().split(" ")
+        let fits = kinds.any({ k => k == o.category })
+            && o.size[1] >= (std.num.parse_f64(tall[0]) ?? 0.0) && o.size[1] <= (std.num.parse_f64(tall[1]) ?? 0.0)
+            && o.size[0].max(o.size[2]) <= wide
+        let others: Vec<str> = []
+        for w in part[3].split(",") { if !w.trim().is_empty() { others.push(w.trim().clone()) } }
+        out.push(Name { name: part[0].trim().clone(), others, fits, usual: kinds[0] == o.category })
+    }
+    out
+}
+
+/// What an answer means, if anything: "A wooden bookcase." is a bookshelf. "A cat" is nothing, and so
+/// is a coffee table that comes up to your waist.
+fn understood(answer: str, names: Vec<Name>) -> Option<str> {
+    let said = " ${std.text.lower(answer).trim()}"
+    while said.ends_with(".") || said.ends_with("!") || said.ends_with("\"") { said = said[0..said.len() - 1].clone() }
+    let best: Option<str> = .None
+    let length: u64 = 0
+    for n in names {
+        let words = n.others.clone()
+        words.push(std.text.lower(n.name))
+        for w in words {
+            if w.len() > length && said.ends_with(" $w") {
+                best = if n.fits { .Some(n.name.clone()) } else { .None }
+                length = w.len()
+            }
+        }
+    }
+    best
+}
+
+/// The name of thing `i`, once the `left` photos still to be looked at can't change it. After the
+/// last one there is always a name, if only the scanner's own.
+pub fn Room.settle(r: Room, i: u64, answers: Vec<str>, left: u64) -> Option<str> {
+    let .Some(name) = r.objects[i].settle(answers, left) else { return .None }
+    // Close up, a kitchen cabinet is just a cabinet.
+    if name == "cabinet" && r.objects.any({ o =>
+        ["oven", "stove", "dishwasher"].any({ k => k == o.category }) && origin4(o.transform).sub(origin4(r.objects[i].transform)).len() < 3.0
+    }) { return .Some("kitchen cabinet") }
+    .Some(name)
+}
+
+/// The name most photos agree on.
+fn Thing.settle(o: Thing, answers: Vec<str>, left: u64) -> Option<str> {
+    let names = names_for(o)
+    let votes: Vec<(str, u64)> = []
+    for a in answers {
+        let .Some(n) = understood(a, names) else { continue }
+        let known = false
+        for i in 0..votes.len() { if votes[i].0 == n { votes[i].1 += 1; known = true } }
+        if !known { votes.push((n, 1)) }
+    }
+    let best = ""
+    let most: u64 = 0
+    let next: u64 = 0
+    for v in votes {
+        // On equal votes the clearest photo wins, unless it only repeats what the scanner said.
+        if v.1 > most || (v.1 == most && best == o.category) {
+            next = most
+            best = v.0.clone()
+            most = v.1
+        } else if v.1 > next { next = v.1 }
+    }
+    if left > 0 { return if most > next + left { .Some(best) } else { .None } }
+    .Some(if best.is_empty() || best == o.category { o.described() } else { best })
+}
+
+/// What the scanner itself says a thing is, in the fewest words: "shelf", "dining table", "bed".
+pub fn Thing.described(o: Thing) -> str {
+    for a in o.attributes {
+        if a == "shelf" || a == "cabinet" { return a.clone() }
+        if a == "stool" { return a.clone() }
+        if a == "swivel" { return "office chair" }
+        if a == "single seat" { return "armchair" }
+        if a == "dining" || a == "coffee" { return "$a ${o.category}" }
+    }
+    if o.category == "washer" { "washing machine" } else { o.category.clone() }
+}
+
+/// A part of a photo to look at, in pixels from its top left.
+@derive(std.Json)
+pub struct View { file: str, x: f64, y: f64, width: f64, height: f64 }
+
+/// A thing, what to ask about it (nothing if the scanner's word is enough), and the best photos of it,
+/// clearest first.
+@derive(std.Json)
+pub struct Look { id: str, ask: str, views: Vec<View> }
+
+const VIEWS: u64 = 3
+
+pub fn Room.looks(r: Room, photos: Vec<Photo>) -> Vec<Look> {
+    let out: Vec<Look> = []
+    for i in 0..r.objects.len() {
+        let o = r.objects[i]
+        let names: Vec<str> = []
+        let all = names_for(o)
+        for n in all { if n.fits && n.usual { names.push(n.name.clone()) } }
+        for n in all { if n.fits && !n.usual { names.push(n.name.clone()) } }
+        let views = r.views(i, photos)
+        let ask = if o.name.is_some() || names.is_empty() || views.is_empty() { "" } else { question(o, names) }
+        out.push(Look { id: o.id.clone(), ask, views })
+    }
+    out
+}
+
+fn question(o: Thing, names: Vec<str>) -> str {
+    let some: Vec<str> = []
+    for n in names { if some.len() < 20 { some.push(n.clone()) } }
+    "What piece of furniture or appliance is this? Ignore things lying on it or in front of it, and people and pets. A scanner thinks it is some kind of ${o.category}, ${fixed(o.size[0], 1)} m wide, ${fixed(o.size[2], 1)} m deep and ${fixed(o.size[1], 1)} m tall. Answer with its most specific everyday name only, one to three words, such as ${std.text.join(some, ", ")}."
+}
+
+/// How good a photo is of a thing, and where in it the thing is.
+struct Sight { score: f64, at: P3, look: P3, view: View }
+
+fn Room.views(r: Room, i: u64, photos: Vec<Photo>) -> Vec<View> {
+    let all: Vec<Sight> = []
+    for p in photos { if r.sight(i, p) is .Some(s) { all.push(s) } }
+    let out: Vec<View> = []
+    while out.len() < VIEWS && !all.is_empty() {
+        let best: u64 = 0
+        for k in 1..all.len() { if all[k].score > all[best].score { best = k } }
+        if all[best].score < 0.02 { break }
+        out.push(all[best].view.clone())
+        let (at, look) = (all[best].at, all[best].look)
+        let rest: Vec<Sight> = []
+        for k in 0..all.len() {
+            if k == best { continue }
+            // A second opinion is worth more from somewhere else.
+            let same = all[k].at.sub(at).len() < 0.5 && all[k].look.dot(look) > 0.94
+            rest.push(Sight { score: all[k].score * if same { 0.4 } else { 1.0 }, at: all[k].at, look: all[k].look, view: all[k].view.clone() })
+        }
+        all = rest
+    }
+    out
+}
+
+fn axis(m: Vec<f64>, i: u64) -> P3 { P3 { x: m[i * 4], y: m[i * 4 + 1], z: m[i * 4 + 2] } }
+
+fn Room.sight(r: Room, i: u64, p: Photo) -> Option<Sight> {
+    let o = r.objects[i]
+    let eye = origin4(p.transform)
+    let look = axis(p.transform, 2).scale(0.0 - 1.0)
+    if origin4(o.transform).sub(eye).dot(look) < 0.3 { return .None }
+
+    let (left, top, right, bottom) = (1000000.0f64, 1000000.0f64, 0.0 - 1000000.0f64, 0.0 - 1000000.0f64)
+    for sx in [0.0 - 0.5f64, 0.5] { for sy in [0.0 - 0.5f64, 0.5] { for sz in [0.0 - 0.5f64, 0.5] {
+        let d = apply4(o.transform, P3 { x: sx * o.size[0], y: sy * o.size[1], z: sz * o.size[2] }).sub(eye)
+        let far = d.dot(look).max(0.1)
+        let u = p.cx + p.fx * d.dot(axis(p.transform, 0)) / far
+        let v = p.cy - p.fy * d.dot(axis(p.transform, 1)) / far
+        left = left.min(u)
+        right = right.max(u)
+        top = top.min(v)
+        bottom = bottom.max(v)
+    } } }
+    let (w, h) = (p.width.to_f64(), p.height.to_f64())
+    let shown = (right.min(w) - left.max(0.0)).max(0.0) * (bottom.min(h) - top.max(0.0)).max(0.0)
+    let whole = shown / ((right - left) * (bottom - top)).max(1.0)
+    if whole < 0.12 { return .None }
+
+    // How much of it other things and walls leave in view.
+    let open: f64 = 0.0
+    for c in [(0.0f64, 0.0f64), (0.0 - 0.35, 0.3), (0.35, 0.3), (0.0 - 0.35, 0.0 - 0.3), (0.35, 0.0 - 0.3)] {
+        let spot = apply4(o.transform, P3 { x: c.0 * o.size[0], y: c.1 * o.size[1], z: 0.0 })
+        let hidden = false
+        for j in 0..r.objects.len() { if j != i && blocks(r.objects[j].transform, r.objects[j].size, eye, spot) { hidden = true } }
+        for s in r.surfaces { if s.kind == "wall" && blocks(s.transform, s.size, eye, spot) { hidden = true } }
+        if !hidden { open += 0.2 }
+    }
+    // Cupboards tell you more from the front than from the side.
+    let toward = origin4(o.transform).sub(eye).unit()
+    let front = toward.dot(axis(o.transform, 2)).abs()
+    let big = (shown / (w * h) / 0.15).min(1.0).sqrt()
+
+    // Some of what's around it helps, as it does for people.
+    let pad = 0.3 * (right - left).max(bottom - top)
+    left = (left - pad).max(0.0)
+    top = (top - pad).max(0.0)
+    let view = View {
+        file: p.file.clone(), x: left.round(), y: top.round(),
+        width: ((right + pad).min(w) - left).round(), height: ((bottom + pad).min(h) - top).round(),
+    }
+    .Some(Sight { score: whole * big * (0.1 + 0.9 * open) * (0.3 + 0.7 * front), at: eye, look, view })
+}
+
+/// Whether the box `m`, `size` stands between two points. Both must be outside it.
+fn blocks(m: Vec<f64>, size: Vec<f64>, a: P3, b: P3) -> bool {
+    let from = a.sub(origin4(m))
+    let way = b.sub(a)
+    let enter: f64 = 0.0
+    let leave: f64 = 1.0
+    for i in 0..3u64 {
+        let half = (size[i] / 2.0).max(0.01)
+        let s = from.dot(axis(m, i))
+        let d = way.dot(axis(m, i))
+        if d.abs() < 0.000001 {
+            if s.abs() > half { return false }
+            continue
+        }
+        let t1 = (0.0 - half - s) / d
+        let t2 = (half - s) / d
+        enter = enter.max(t1.min(t2))
+        leave = leave.min(t1.max(t2))
+    }
+    enter < leave
+}
