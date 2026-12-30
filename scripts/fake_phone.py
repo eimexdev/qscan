@@ -122,7 +122,7 @@ class Receiver:
         ticket = [l.split()[2] for l in open(f"{home}/dumbpipe.log") if l.startswith("dumbpipe connect-tcp")][0]
         with socket.create_server(("127.0.0.1", 0)) as s:
             self.addr = "127.0.0.1:%d" % s.getsockname()[1]
-        self.pipe = subprocess.Popen(["dumbpipe", "connect-tcp", "--addr", self.addr, ticket], stderr=subprocess.DEVNULL)
+        self.pipe = subprocess.Popen([PIPE, "connect-tcp", "--addr", self.addr, ticket], stderr=subprocess.DEVNULL)
         for _ in range(100):
             try:
                 socket.create_connection(tuple(self.addr.split(":"))).close(); break
@@ -133,6 +133,10 @@ class Receiver:
         out, err = self.run.communicate(timeout=20)
         self.pipe.kill(); self.pipe.wait()
         return self.run.returncode, out, err
+
+
+PIPE = shutil.copy(os.path.join(os.path.dirname(__file__), "../blood/tools/dumbpipe"),
+                   os.path.join(tempfile.mkdtemp(), "phone.exe" if os.name == "nt" else "phone"))
 
 
 def dumbpipes():
@@ -155,6 +159,18 @@ def main():
         h = dict(op="hello", device="x", scan="", files=[])
         assert Phone(r.addr).ask(token=token, **h)["ok"]
         assert not Phone(r.addr).ask(token="0" * 64, **h)["ok"], "wrong token accepted"
+
+        # Someone who sends a byte now and then is cut off, and doesn't keep the phone out.
+        slow = Phone(r.addr)
+        began = time.time()
+        try:
+            while time.time() - began < 25:
+                slow.s.sendall(b"x"); time.sleep(0.5)
+        except OSError:
+            pass
+        assert time.time() - began < 20, "a slow stranger held the line"
+        assert Phone(r.addr).ask(token=token, **h)["ok"]
+
         for bad in ["../x", "/etc/x", "a/../../x", ".hidden", "plan.json", "history/1.json", "a//b", "x.part"]:
             assert not push(r.addr, token, "room-a", [(bad, b"x"), fs[-1]])[0]["ok"], bad
         for bad in ["../x", "", "latest", "a/b", ".x"]:

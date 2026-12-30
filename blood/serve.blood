@@ -12,8 +12,6 @@ pub enum Goal { Phone, Scan }
 /// What one connection brought.
 pub enum Got { Nothing, Phone, Scan }
 
-const NO_PIPE: str = "dumbpipe is missing. It comes with qscan, in the same archive: put both in a folder on your PATH"
-
 /// This computer's identity, made once. `fresh_token` also unpairs every phone.
 pub fn config(home: str, fresh_token: bool) -> Config needs { std.sys.Fs, std.sys.Random } fails { Oops, std.sys.IoError } {
     let path = "$home/config.json"
@@ -49,13 +47,13 @@ pub fn computer_name() -> str needs { std.sys.Process, std.sys.Env } {
 /// Starts dumbpipe so that it can't outlive this process, however this process goes. Windows sees to
 /// that when it is started in a group of its own. Elsewhere a helper holds the other end of its
 /// standard input, and ends it when that closes.
-fn start_pipe(home: str, key: str, port: u16) -> std.sys.IoChild
+fn start_pipe(program: str, home: str, key: str, port: u16) -> std.sys.IoChild
     needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError }
 {
     let windows = std.os.target() is .Windows
-    let c = std.sys.command(if windows { "dumbpipe" } else { "/bin/sh" })
+    let c = std.sys.command(if windows { program.clone() } else { "/bin/sh" })
     let args: Vec<str> = if windows { ["listen-tcp", "--host"] } else { [
-        "-c", "exec 3<&0; (read -r _ <&3; kill $$$$ 2>/dev/null) & exec dumbpipe listen-tcp --host \"$1\" </dev/null 3<&-", "qscan",
+        "-c", "exec 3<&0; (read -r _ <&3; kill $$$$ 2>/dev/null) & exec \"$0\" listen-tcp --host \"$1\" </dev/null 3<&-", program.clone(),
     ] }
     args.push("127.0.0.1:$port")
     for a in args { std.sys.arg(mut c, a) }
@@ -86,7 +84,7 @@ pub fn find_ticket(log: str) -> Option<str> {
 
 /// Waits for the phone, then closes up again.
 pub fn listen(goal: Goal, seconds: u64)
-    needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { BuiltIn, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { Oops, std.sys.IoError }
 {
     let home = make_home()?
@@ -100,9 +98,7 @@ pub fn listen(goal: Goal, seconds: u64)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
-    let pipe = try { start_pipe(home, conf.key, std.sys.Net.local_port(listener)?)? } catch {
-        std.sys.IoError { path, kind } => fail Oops { why: if kind == .NotFound { NO_PIPE } else { "can't start dumbpipe: $path: $kind" } },
-    }
+    let pipe = start_pipe(tool(DUMBPIPE)?, home, conf.key, std.sys.Net.local_port(listener)?)?
     defer std.sys.IoChild.abort(move pipe)
 
     let online = false
@@ -117,7 +113,7 @@ pub fn listen(goal: Goal, seconds: u64)
         }
         if pipe.try_wait()? is .Some(_) {
             let log = std.sys.Fs.read_text("$home/dumbpipe.log") ?? ""
-            fail Oops { why: if log.contains("not found") { NO_PIPE } else { "dumbpipe stopped: ${log.trim()}" } }
+            fail Oops { why: "the connection stopped: ${log.trim()}" }
         }
         let next = try std.sys.Net.accept_nonblocking(listener)
         match move next {

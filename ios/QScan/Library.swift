@@ -98,7 +98,9 @@ final class Library {
                 let created = (try? d.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .now
                 let m = Manifest(id: d.lastPathComponent, name: "Recovered scan", created: created.formatted(.iso8601),
                                  device: deviceName(), photos: photos.count, triangles: 0)
-                if (try? adopt(d, m)) != nil { continue }
+                // If it can't be saved now, on a full phone say, it stays for the next try.
+                _ = try? adopt(d, m)
+                continue
             }
             try? FileManager.default.removeItem(at: d)
         }
